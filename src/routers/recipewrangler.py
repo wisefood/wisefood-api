@@ -410,12 +410,16 @@ async def recipe_adaptation(
     recipe_id: str,
     request: Request,
     region: RecipeRegionEnum,
-    mode: Literal["nutrition", "sustainability", "cost", "time"] = Query("nutrition"),
+    mode: Literal["nutrition", "sustainability", "combined"] = Query("nutrition"),
     allergens: List[str] = Query(default=[], description="Member allergens; no swap may contain them. Repeat the parameter."),
     diet: Optional[Literal["vegan", "vegetarian", "pescatarian"]] = Query(default=None),
+    cost: Literal["any", "same", "cheaper"] = Query("any", description="Budget limit: any, keep the same cost, or make it cheaper."),
+    time: Literal["any", "same", "faster"] = Query("any", description="Cooking-time limit: any, no longer than now, or faster."),
 ):
-    """One adaptation of the recipe for a mode and region (nutrition,
-    sustainability, cost or time), in the same row shape for every mode.
+    """One adaptation of the recipe for a goal and region (nutrition,
+    sustainability or combined) under the user's budget and time limits, in
+    the same row shape for every goal. The answer may be `pending` with
+    `retry_after_seconds`: the UI asks again.
 
     Passed through untouched: the shape is the recipe backend's
     `AdaptationResponse`, whose nested parts differ per mode, so a gateway
@@ -428,6 +432,8 @@ async def recipe_adaptation(
         region=region.value,
         allergens=allergens,
         diet=diet,
+        cost=cost,
+        time=time,
     )
 
 

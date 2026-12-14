@@ -554,13 +554,20 @@ class RecipeWrangler:
         region: str,
         allergens: Optional[List[str]] = None,
         diet: Optional[str] = None,
+        cost: str = "any",
+        time: str = "any",
     ):
-        """One adaptation row (nutrition, sustainability, cost or time)."""
+        """One adaptation row (goal nutrition, sustainability or combined), under the user's budget and time limits."""
         params: Dict[str, Any] = {"mode": mode, "region": region}
         if allergens:
             params["allergens"] = list(allergens)  # httpx repeats list params
         if diet:
             params["diet"] = diet
+        # "any" is the backend default: leaving it out keeps the request identical to the stored-answer one
+        if cost and cost != "any":
+            params["cost"] = cost
+        if time and time != "any":
+            params["time"] = time
         return await cls.get(
             f"/api/v1/recipes/{recipe_id}/adaptations",
             params=params,
