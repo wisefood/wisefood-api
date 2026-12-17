@@ -352,7 +352,11 @@ api.add_middleware(
     # X-Request-Id is exposed so the browser can read the correlation id off a
     # response and report it with a bug — without this the header arrives but
     # JavaScript cannot see it.
-    expose_headers=["Content-Length", context.REQUEST_ID_HEADER],
+    # Content-Disposition and X-Total-Count are what an export says about
+    # itself: the file's name, and how many rows matched beyond the ones sent.
+    expose_headers=[
+        "Content-Length", "Content-Disposition", "X-Total-Count", context.REQUEST_ID_HEADER,
+    ],
 )
 
 # Assign a correlation id, resolve who is asking, and populate the

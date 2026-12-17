@@ -23,7 +23,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
@@ -263,8 +263,18 @@ async def ingest_client_errors(request: Request, body: ClientErrorBatch):
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
 
+    from analytics.noise import is_ingest_error
+
     user_agent = request.headers.get("user-agent")
+    accepted = 0
     for event in body.events:
+        # A browser that could not post its own page views used to report
+        # each failed batch here, as an error: forty-six of them in one
+        # visit. A current client no longer sends them; this is for the tabs
+        # still running an older one.
+        if event.kind == "http" and is_ingest_error(event.message, event.url_path):
+            continue
+        accepted += 1
         RECORDER.record_client_error(
             app=event.app,
             user_agent=user_agent,
@@ -281,7 +291,7 @@ async def ingest_client_errors(request: Request, body: ClientErrorBatch):
             release=event.release,
             occurred_at=event.occurred_at,
         )
-    return ActivityIngestResponse(accepted=len(body.events)).model_dump()
+    return ActivityIngestResponse(accepted=accepted).model_dump()
 
 
 @router.post(
@@ -649,9 +659,6 @@ async def export_csv(
 
     Streamed, so a large export does not build the whole file in memory first.
     """
-    import csv
-    import io
-
     import analytics.reports as reports_module
 
     choice = _EXPORTS.get(report)
@@ -675,6 +682,18 @@ async def export_csv(
         app="console",
         props={"report": report, "rows": len(rows), "days": payload.get("days")},
     )
+
+    return _csv_response(report, payload, rows)
+
+
+def _csv_response(report: str, payload: Dict[str, Any], rows: List[Dict[str, Any]]):
+    """Rows as a CSV download, streamed.
+
+    Shared by every export so they all open the same way: a comment line
+    saying what the file is and over what period, then a header, then rows.
+    """
+    import csv
+    import io
 
     def generate():
         buffer = io.StringIO()
@@ -1247,6 +1266,188 @@ async def foodchat_plan_review(request: Request, plan_id: str):
         props={"plan_id": cleaned, "available": result["available"]},
     )
     return result
+
+
+def _conversation_filters(
+    days: int, since: Optional[str], until: Optional[str], intent: Optional[str],
+    outcome: Optional[str], who: Optional[str], search: Optional[str], min_turns: Optional[int],
+) -> Dict[str, Any]:
+    """The list's filters, checked once for the list and both of its exports."""
+    from analytics.reports import CONVERSATION_OUTCOMES
+
+    if outcome and outcome not in CONVERSATION_OUTCOMES:
+        raise DataError(
+            detail=f"Unknown outcome '{outcome}'. One of: {', '.join(CONVERSATION_OUTCOMES)}"
+        )
+    if who and who not in ("guests", "signed_in"):
+        raise DataError(detail="Unknown 'who'. One of: guests, signed_in")
+    return {
+        "days": days, "since": since, "until": until, "intent": intent or None,
+        "outcome": outcome or None, "who": who or None, "search": search or None,
+        "min_turns": min_turns,
+    }
+
+
+@router.get("/foodchat/conversations", dependencies=[Depends(auth("admin,expert"))])
+@render()
+async def foodchat_conversation_list(
+    request: Request,
+    days: int = 30,
+    limit: int = 50,
+    offset: int = 0,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    intent: Optional[str] = None,
+    outcome: Optional[str] = None,
+    who: Optional[str] = None,
+    search: Optional[str] = None,
+    min_turns: Optional[int] = None,
+):
+    """FoodChat conversations in a period, one row each, newest first.
+
+    How each went — turns, the intents FoodChat read, plans made and kept,
+    failures, waits, ratings — and never what was said: that is
+    `/foodchat/conversations/{id}`, one conversation per read.
+
+    `outcome`: failed | plans | no_plan | saved | rated_down.
+    `who`: guests | signed_in. `search`: a conversation id or a visit reference.
+    """
+    from analytics.reports import foodchat_conversations
+
+    result = await foodchat_conversations(
+        limit=limit, offset=offset,
+        **_conversation_filters(days, since, until, intent, outcome, who, search, min_turns),
+    )
+    RECORDER.record_event(
+        "expert.conversations_reviewed",
+        app="console",
+        props={"days": result.get("days"), "returned": len(result.get("conversations") or [])},
+    )
+    return result
+
+
+def _conversation_csv_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """A conversation as one spreadsheet row: lists become readable cells."""
+    path = " > ".join(
+        step["step"] if step["repeats"] == 1 else f"{step['step']} x{step['repeats']}"
+        for step in row.get("path") or []
+    )
+    # Who it was stays in the console: a file that leaves it names a
+    # conversation by its own id and the visits it happened in.
+    flat = {
+        key: value for key, value in row.items()
+        if key not in ("path", "down_reasons", "user_id")
+    }
+    flat["path"] = path
+    flat["down_reasons"] = " | ".join(row.get("down_reasons") or [])
+    return flat
+
+
+@router.get("/foodchat/conversations.csv", dependencies=[Depends(auth("admin,expert"))])
+async def foodchat_conversation_list_csv(
+    request: Request,
+    days: int = 30,
+    limit: int = 1000,
+    offset: int = 0,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    intent: Optional[str] = None,
+    outcome: Optional[str] = None,
+    who: Optional[str] = None,
+    search: Optional[str] = None,
+    min_turns: Optional[int] = None,
+):
+    """The conversations list as a spreadsheet: the same rows, the same filters.
+
+    No words from any conversation and no account id, so it is the file to
+    take into a notebook for latency, failure and intent analysis.
+    """
+    from analytics.reports import foodchat_conversations
+
+    result = await foodchat_conversations(
+        limit=limit, offset=offset,
+        **_conversation_filters(days, since, until, intent, outcome, who, search, min_turns),
+    )
+    rows = [_conversation_csv_row(row) for row in result.get("conversations") or []]
+    RECORDER.record_event(
+        "expert.report_exported",
+        app="console",
+        props={"report": "foodchat-conversations", "rows": len(rows), "days": result.get("days")},
+    )
+    return _csv_response("foodchat-conversations", result, rows)
+
+
+#: Conversations one transcript export may hold. Each is a read of FoodChat;
+#: a longer period is taken a page at a time with `offset`.
+MAX_TRANSCRIPT_EXPORT = 500
+
+
+@router.get("/foodchat/conversations.jsonl", dependencies=[Depends(auth("admin,expert"))])
+async def foodchat_conversation_export(
+    request: Request,
+    days: int = 30,
+    limit: int = 200,
+    offset: int = 0,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    intent: Optional[str] = None,
+    outcome: Optional[str] = None,
+    who: Optional[str] = None,
+    search: Optional[str] = None,
+    min_turns: Optional[int] = None,
+):
+    """Conversations with what was said, one JSON object per line.
+
+    The list's rows, each with its messages (role, text, the intent FoodChat
+    read, the plan a reply made) and its plans with what they were asked for.
+    The same filters as the list; at most 500 conversations a call, the next
+    page with `offset`. The first line of the response headers says how many
+    matched (`X-Total-Count`).
+
+    This is the widest read the console offers: what people typed, in bulk,
+    leaving the platform as a file. So it is reviewers only like every other
+    read here, no account, profile or household id is in the file (a
+    conversation is named by its own id and the visits it happened in), and it
+    is recorded twice over — the export as a whole, and each conversation in
+    it as a conversation read, exactly as if it had been opened on screen.
+    """
+    import json
+
+    from analytics.reports import conversations_with_transcripts, foodchat_conversations
+
+    result = await foodchat_conversations(
+        limit=max(1, min(int(limit or 200), MAX_TRANSCRIPT_EXPORT)), offset=offset,
+        **_conversation_filters(days, since, until, intent, outcome, who, search, min_turns),
+    )
+    conversations = [
+        {key: value for key, value in row.items() if key != "user_id"}
+        for row in result.get("conversations") or []
+    ]
+    RECORDER.record_event(
+        "expert.conversations_exported",
+        app="console",
+        props={"rows": len(conversations), "days": result.get("days"), "offset": result.get("offset")},
+    )
+    for row in conversations:
+        RECORDER.record_event(
+            "expert.conversation_read",
+            app="console",
+            props={"session_id": row["conversation_id"], "via": "export"},
+        )
+
+    async def generate():
+        async for record in conversations_with_transcripts(conversations):
+            yield json.dumps(record, ensure_ascii=False, default=str) + "\n"
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return StreamingResponse(
+        generate(),
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="wisefood-foodchat-conversations-{stamp}.jsonl"',
+            "X-Total-Count": str(result.get("total") or 0),
+        },
+    )
 
 
 @router.get("/foodchat/conversations/{session_id}", dependencies=[Depends(auth("admin,expert"))])

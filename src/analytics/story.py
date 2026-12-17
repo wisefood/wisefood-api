@@ -13,6 +13,11 @@ conversation, or a pause of half an hour, starts another. Errors, frustrated
 clicks and anything without a product of its own belong to whichever chapter
 they happened in, because that is where they are evidence.
 
+Trouble is told once. The same failed request or browser error repeating
+through a chapter is one moment that says how many times, not a column of
+copies; the recorder's own failed deliveries and the answers the app expects
+(see `analytics.noise`) are not moments at all. They stay in the raw timeline.
+
 Nothing here reads text a member typed into chat. A question's or a search's
 words appear only where the gateway kept them, exactly as on the search list;
 a rating carries the reason or comment its author left.
@@ -23,7 +28,15 @@ Pure, so the shaping can be tested without a database.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from analytics.noise import (
+    collapse_key,
+    echoes_gateway,
+    is_expected_response,
+    is_ingest_call,
+    is_ingest_error,
+)
 
 #: Moments a story keeps before saying how many it left out.
 MAX_STORY_MOMENTS = 600
@@ -201,12 +214,23 @@ def build_story(
             relaxed=bool(row.get("relaxed")),
         )
 
+    # Every failed request, the quiet ones included, so the browser's own
+    # report of the same failure can be recognised and told once.
+    gateway_failures: List[Tuple[Optional[datetime], Optional[str], Optional[str], Any]] = []
+
     for event in events:
         kind = event.get("event_type") or ""
         props = event.get("props") or {}
         at = event.get("occurred_at")
         if kind == "http.request":
             if (event.get("status") or 0) >= 400:
+                gateway_failures.append(
+                    (_parse(at), event.get("method"), event.get("route"), event.get("status"))
+                )
+                if is_ingest_call(event.get("method"), event.get("route")) or is_expected_response(
+                    event.get("method"), event.get("route"), event.get("status")
+                ):
+                    continue
                 add(
                     "error",
                     at,
@@ -241,6 +265,10 @@ def build_story(
             add("event", at, product, event_type=kind, **kept)
 
     for error in client_errors:
+        if is_ingest_error(error.get("message"), error.get("url_path")):
+            continue
+        if echoes_gateway(error.get("message"), _parse(error.get("occurred_at")), gateway_failures):
+            continue
         add(
             "client_error",
             error.get("occurred_at"),
@@ -268,29 +296,25 @@ def build_story(
     # Stable within a timestamp: the order sources were read in is the order
     # a turn, its rating and the page that followed actually happened.
     moments.sort(key=lambda m: m["_at"])
-    total = len(moments)
-    kept = moments[:MAX_STORY_MOMENTS]
-    if not kept:
+    if not moments:
         return {"chapters": [], "moments": 0, "total": 0, "truncated": False}
 
-    start = kept[0]["_at"]
+    start = moments[0]["_at"]
     idle = timedelta(minutes=CHAPTER_IDLE_MINUTES)
     chapters: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
     previous_at: Optional[datetime] = None
+    # The trouble already told in the chapter being written, by what it was.
+    told: Dict[tuple, Dict[str, Any]] = {}
+    kept = 0
+    total = 0
 
-    for index, moment in enumerate(kept):
+    for moment in moments:
         at = moment.pop("_at")
-        moment["id"] = index
-        moment["occurred_at"] = at.isoformat()
-        moment["offset_seconds"] = int((at - start).total_seconds())
-        moment["gap_seconds"] = (
-            int((at - previous_at).total_seconds()) if previous_at is not None else None
-        )
         product = moment.get("product")
         opens = moment["kind"] not in _ATTACHED and product is not None
         conversation = moment.get("conversation_id")
-        if (
+        starts_chapter = (
             current is None
             or (previous_at is not None and at - previous_at > idle)
             or (opens and product != current["product"])
@@ -299,15 +323,46 @@ def build_story(
                 and current["conversation_id"]
                 and conversation != current["conversation_id"]
             )
-        ):
+        )
+
+        # The same thing going wrong again, in the same part of the visit, is
+        # the first moment happening once more. It still counts as activity:
+        # a run of errors is not a pause.
+        key = collapse_key(moment)
+        if key is not None and not starts_chapter and key in told:
+            first = told[key]
+            first["repeats"] = int(first.get("repeats") or 1) + 1
+            first["last_offset_seconds"] = int((at - start).total_seconds())
+            previous_at = at
+            continue
+
+        total += 1
+        if kept >= MAX_STORY_MOMENTS:
+            # Counted, so the page can say how much it left out, and still
+            # read for the chapter boundary the next moment is measured from.
+            previous_at = at
+            continue
+
+        if starts_chapter:
             current = _chapter(len(chapters), product if opens else (product or "other"), at, start)
             chapters.append(current)
+            told = {}
+        moment["id"] = kept
+        moment["occurred_at"] = at.isoformat()
+        moment["offset_seconds"] = int((at - start).total_seconds())
+        moment["gap_seconds"] = (
+            int((at - previous_at).total_seconds()) if previous_at is not None else None
+        )
+        if key is not None:
+            moment["repeats"] = 1
+            told[key] = moment
         if conversation and not current["conversation_id"]:
             current["conversation_id"] = conversation
         current["moments"].append(moment)
         current["ended_at"] = at.isoformat()
         _count(current["counts"], moment)
         previous_at = at
+        kept += 1
 
     for chapter in chapters:
         last = _parse(chapter["ended_at"])
@@ -316,9 +371,9 @@ def build_story(
 
     return {
         "chapters": chapters,
-        "moments": len(kept),
+        "moments": kept,
         "total": total,
-        "truncated": total > len(kept),
+        "truncated": total > kept,
     }
 
 

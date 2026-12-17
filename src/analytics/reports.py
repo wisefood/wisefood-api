@@ -16,7 +16,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import Numeric, func, select
+from sqlalchemy import Numeric, and_, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 
 from analytics.recorder import label_allowed
@@ -399,6 +399,7 @@ async def session_summary(
     how many questions, how many meal plans — without the caller having to know
     which table each of those lives in.
     """
+    from analytics.noise import felt_failure, recorder_delivery
     from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, ClientError, FeedbackRecord, LLMUsage, SearchQuery, UIInteraction
 
@@ -420,7 +421,9 @@ async def session_summary(
                     func.min(ActivityEvent.occurred_at),
                     func.max(ActivityEvent.occurred_at),
                     func.count(func.distinct(ActivityEvent.user_id)),
-                    func.count().filter(ActivityEvent.status >= 400),
+                    # Not every 4xx: the recorder's own refused batches and the
+                    # answers the app expects are not failures (analytics.noise).
+                    func.count().filter(felt_failure(ActivityEvent)),
                     func.count().filter(ActivityEvent.status >= 500),
                     func.percentile_disc(0.95).within_group(ActivityEvent.duration_ms),
                 ).where(ActivityEvent.client_session_id == session_id)
@@ -587,9 +590,15 @@ async def session_summary(
                     ClientError.url_path,
                     ClientError.handled,
                 )
-                .where(ClientError.client_session_id == session_id)
+                # The recorder's own failed deliveries are left out here, not
+                # only in the story: forty-six of them used to fill this read's
+                # whole allowance and push the real errors off the end of it.
+                .where(
+                    ClientError.client_session_id == session_id,
+                    ~recorder_delivery(ClientError),
+                )
                 .order_by(ClientError.occurred_at.asc())
-                .limit(50)
+                .limit(200)
             )
         ).all()
 
@@ -4081,6 +4090,21 @@ _BOARD_ACTIVITY = {
     "recipes": ("recipe.view", "recipe.result_click"),
 }
 
+#: Which apps' events make a product, for the board's product filter. The
+#: catalogue is where FoodScholar's articles and guides are read.
+_BOARD_PRODUCT_APPS = {
+    "foodchat": ("foodchat",),
+    "foodscholar": ("foodscholar", "catalog"),
+    "catalog": ("catalog",),
+    "recipewrangler": ("recipewrangler",),
+}
+
+#: Requests are not use. The dashboard reads the member's saved and current
+#: plans from FoodChat on every load, so "any FoodChat request" was true of
+#: everybody who opened the app: 325 sessions in a month, of which 121 had a
+#: conversation. A product was used when something was done in it.
+_NOT_USE = ("http.request",)
+
 
 async def session_board(
     *,
@@ -4109,23 +4133,66 @@ async def session_board(
     Filterable on every column anyone would think to ask about, because the
     question is never "show me all sessions" — it is "show me the ones on
     Safari", or "the ones that errored", or "this person's".
+
+    **Every visit that did anything is a row**, whether or not its browser
+    sent a device record. The board used to list device records, and a browser
+    only sends one while browser recording is on and nothing blocks it: in the
+    month this was written 679 visits had recorded activity and 86 had a
+    device record, so 115 of the 121 visits with a FoodChat conversation could
+    not be found here at all. A visit without one is listed from its activity,
+    says so (`has_device`), and is simply not matched by a device filter.
     """
     from sqlalchemy import distinct, or_
 
+    from analytics.noise import felt_failure, real_browser_error
     from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
-    from sql import ActivityEvent, ClientSession, FeedbackRecord, SearchQuery, UIInteraction
+    from sql import (
+        ActivityEvent,
+        ClientError,
+        ClientSession,
+        FeedbackRecord,
+        SearchQuery,
+        UIInteraction,
+    )
 
     window = _window(days, since, until)
     size = _clamp(limit, 50, 200)
     start = max(0, int(offset or 0))
 
-    filters = [ClientSession.started_at.between(window.since, window.until)]
+    # What the activity record knows of each visit in the window, for the
+    # visits no device record describes.
+    seen = (
+        select(
+            ActivityEvent.client_session_id.label("sid"),
+            func.min(ActivityEvent.occurred_at).label("first_at"),
+            func.max(ActivityEvent.occurred_at).label("last_at"),
+            func.max(ActivityEvent.user_id).label("user_id"),
+            func.max(ActivityEvent.member_id).label("member_id"),
+            func.bool_or(ActivityEvent.is_guest).label("is_guest"),
+        )
+        .where(
+            ActivityEvent.client_session_id.isnot(None),
+            ActivityEvent.occurred_at.between(window.since, window.until),
+        )
+        .group_by(ActivityEvent.client_session_id)
+        .subquery("seen")
+    )
+    visits = seen.join(ClientSession, ClientSession.session_id == seen.c.sid, full=True)
+    visit_id = func.coalesce(ClientSession.session_id, seen.c.sid)
+    started = func.coalesce(ClientSession.started_at, seen.c.first_at)
+    person = func.coalesce(ClientSession.user_id, seen.c.user_id)
+    has_device = ClientSession.session_id.isnot(None)
+
+    # In the window: it began in it, or did something in it (`seen` holds
+    # only activity inside the window).
+    filters = [or_(seen.c.sid.isnot(None), started.between(window.since, window.until))]
     if not include_bots:
         # A crawler is not a person and a board full of them hides the ones
-        # that are. Counted separately below rather than silently dropped.
-        filters.append(ClientSession.is_bot.is_(False))
+        # that are. Counted separately below rather than silently dropped. A
+        # visit with no device record cannot be told apart, and is kept.
+        filters.append(func.coalesce(ClientSession.is_bot, False).is_(False))
     if user_id:
-        filters.append(ClientSession.user_id == user_id)
+        filters.append(person == user_id)
     if device_type:
         filters.append(ClientSession.device_type == device_type)
     if browser:
@@ -4134,14 +4201,10 @@ async def session_board(
         filters.append(ClientSession.os == os)
     if country:
         filters.append(ClientSession.country == country.upper())
-    if has_errors is True:
-        filters.append(ClientSession.errors > 0)
-    elif has_errors is False:
-        filters.append(ClientSession.errors == 0)
     if search:
         # A prefix match on the session reference, which is what someone reads
         # off the footer and quotes with a typo in the last character.
-        filters.append(ClientSession.session_id.ilike(f"{search.strip()}%"))
+        filters.append(visit_id.ilike(f"{search.strip()}%"))
 
     # Which product, and what was done in it. "Find me the FoodChat sessions"
     # had no answer short of opening every session in the window, which is the
@@ -4159,11 +4222,18 @@ async def session_board(
         )
 
     if app:
-        filters.append(ClientSession.session_id.in_(sessions_where(ActivityEvent.app == app)))
+        filters.append(
+            visit_id.in_(
+                sessions_where(
+                    ActivityEvent.app.in_(_BOARD_PRODUCT_APPS.get(app, (app,))),
+                    ActivityEvent.event_type.notin_(_NOT_USE),
+                )
+            )
+        )
     activity_types = _BOARD_ACTIVITY.get(activity or "")
     if activity == "searches":
         filters.append(
-            ClientSession.session_id.in_(
+            visit_id.in_(
                 select(SearchQuery.client_session_id).where(
                     SearchQuery.client_session_id.isnot(None),
                     SearchQuery.occurred_at >= window.since,
@@ -4172,11 +4242,7 @@ async def session_board(
             )
         )
     elif activity_types:
-        filters.append(
-            ClientSession.session_id.in_(
-                sessions_where(ActivityEvent.event_type.in_(activity_types))
-            )
-        )
+        filters.append(visit_id.in_(sessions_where(ActivityEvent.event_type.in_(activity_types))))
 
     # The sessions somebody should read first: a person said a reply was
     # wrong, clicked something that would not respond, or hit an error.
@@ -4190,24 +4256,47 @@ async def session_board(
         UIInteraction.occurred_at >= window.since,
         UIInteraction.kind.in_(("rage", "dead")),
     )
+    # Something broke: in the browser, or in a request. Counted from the rows
+    # rather than read off the device record's own tally, which counts the
+    # recorder's failed deliveries and does not exist for most visits.
+    broke_in_browser = select(ClientError.client_session_id).where(
+        ClientError.client_session_id.isnot(None),
+        ClientError.occurred_at >= window.since,
+        real_browser_error(ClientError),
+    )
+    if has_errors is True:
+        filters.append(
+            or_(
+                visit_id.in_(broke_in_browser),
+                visit_id.in_(sessions_where(felt_failure(ActivityEvent))),
+            )
+        )
+    elif has_errors is False:
+        filters.append(visit_id.notin_(broke_in_browser))
+        filters.append(visit_id.notin_(sessions_where(felt_failure(ActivityEvent))))
     if activity == "rated_down":
-        filters.append(ClientSession.session_id.in_(rated_down))
+        filters.append(visit_id.in_(rated_down))
     elif activity == "frustrated":
-        filters.append(ClientSession.session_id.in_(frustrated))
+        filters.append(visit_id.in_(frustrated))
     elif activity == "needs_look":
         filters.append(
             or_(
-                ClientSession.session_id.in_(rated_down),
-                ClientSession.session_id.in_(frustrated),
-                ClientSession.errors > 0,
-                ClientSession.session_id.in_(
-                    sessions_where(ActivityEvent.status >= 500)
-                ),
+                visit_id.in_(rated_down),
+                visit_id.in_(frustrated),
+                visit_id.in_(broke_in_browser),
+                visit_id.in_(sessions_where(ActivityEvent.status >= 500)),
             )
         )
 
     async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
-        total = await db.scalar(select(func.count()).select_from(ClientSession).where(*filters))
+        counted = (
+            await db.execute(
+                select(func.count(), func.count().filter(~has_device))
+                .select_from(visits)
+                .where(*filters)
+            )
+        ).one()
+        total, without_device = int(counted[0] or 0), int(counted[1] or 0)
         bots = await db.scalar(
             select(func.count())
             .select_from(ClientSession)
@@ -4217,23 +4306,28 @@ async def session_board(
             )
         )
         rows = (
-            (
-                await db.execute(
-                    select(ClientSession)
-                    .where(*filters)
-                    .order_by(ClientSession.started_at.desc())
-                    .limit(size)
-                    .offset(start)
+            await db.execute(
+                select(
+                    ClientSession,
+                    seen.c.sid,
+                    seen.c.first_at,
+                    seen.c.last_at,
+                    seen.c.user_id,
+                    seen.c.member_id,
+                    seen.c.is_guest,
                 )
+                .select_from(visits)
+                .where(*filters)
+                .order_by(started.desc(), visit_id.asc())
+                .limit(size)
+                .offset(start)
             )
-            .scalars()
-            .all()
-        )
+        ).all()
 
         # Activity is counted from the event table rather than trusted from the
         # session row's own rollup: the rollup is maintained on a best-effort
         # basis and this list is where a discrepancy would be believed.
-        ids = [row.session_id for row in rows]
+        ids = [(device.session_id if device is not None else sid) for device, sid, *_ in rows]
         activity = {}
         if ids:
             activity = {
@@ -4245,7 +4339,19 @@ async def session_board(
                             func.count(),
                             func.min(ActivityEvent.occurred_at),
                             func.max(ActivityEvent.occurred_at),
-                            func.count().filter(ActivityEvent.status >= 400),
+                            # Each failing call once, however often it was
+                            # retried: the row says how many things went
+                            # wrong, as the visit's story does.
+                            func.count(
+                                distinct(
+                                    func.concat_ws(
+                                        " ",
+                                        ActivityEvent.method,
+                                        ActivityEvent.route,
+                                        ActivityEvent.status,
+                                    )
+                                )
+                            ).filter(felt_failure(ActivityEvent)),
                         )
                         .where(ActivityEvent.client_session_id.in_(ids))
                         .group_by(ActivityEvent.client_session_id)
@@ -4268,7 +4374,11 @@ async def session_board(
                         func.count().filter(kind == "qa.ask"),
                         func.count().filter(kind == "qa.answered"),
                         func.count().filter(kind == "recipe.view"),
-                        func.array_agg(func.distinct(ActivityEvent.app)),
+                        # The products used, by the same rule as the filter:
+                        # a request is not use.
+                        func.array_agg(func.distinct(ActivityEvent.app)).filter(
+                            kind.notin_(_NOT_USE)
+                        ),
                     )
                     .where(ActivityEvent.client_session_id.in_(ids))
                     .group_by(ActivityEvent.client_session_id)
@@ -4344,12 +4454,35 @@ async def session_board(
             ).all():
                 done.setdefault(sid, {})["failed_turns"] = int(failed or 0)
 
+        # Distinct things that broke in the browser, per visible visit: one
+        # image failing on a page opened six times is one error, not six.
+        broke: Dict[str, int] = {}
+        if ids:
+            broke = {
+                sid: int(n or 0)
+                for sid, n in (
+                    await db.execute(
+                        select(
+                            ClientError.client_session_id,
+                            func.count(distinct(ClientError.fingerprint)),
+                        )
+                        .where(
+                            ClientError.client_session_id.in_(ids),
+                            real_browser_error(ClientError),
+                        )
+                        .group_by(ClientError.client_session_id)
+                    )
+                ).all()
+            }
+
         # The mix, over the whole filtered set rather than the visible page —
-        # otherwise the summary describes the scroll position.
+        # otherwise the summary describes the scroll position. Of the visits
+        # that have a device record: the rest have no device to be counted by.
         def mix(column):
             return (
-                select(column, func.count(), func.count(distinct(ClientSession.user_id)))
-                .where(*filters)
+                select(column, func.count(), func.count(distinct(person)))
+                .select_from(visits)
+                .where(*filters, has_device)
                 .group_by(column)
                 .order_by(func.count().desc())
                 .limit(15)
@@ -4371,15 +4504,30 @@ async def session_board(
                     func.count().filter(ClientSession.viewport_w.between(1024, 1439)),
                     func.count().filter(ClientSession.viewport_w >= 1440),
                     func.percentile_disc(0.5).within_group(ClientSession.viewport_w),
-                ).where(*filters)
+                )
+                .select_from(visits)
+                .where(*filters, has_device)
             )
         ).one()
 
     sessions = []
-    for row in rows:
-        payload = row.to_dict()
-        events, first, last, errors = activity.get(row.session_id, (0, None, None, 0))
+    for device, sid, first_at, last_at, seen_user, seen_member, seen_guest in rows:
+        if device is not None:
+            payload = device.to_dict()
+            payload["has_device"] = True
+            # A device record written before anybody signed in has no person
+            # on it; the activity that followed may.
+            payload["user_id"] = payload["user_id"] or seen_user
+            payload["member_id"] = payload["member_id"] or seen_member
+            payload["is_guest"] = bool(payload["is_guest"] or seen_guest)
+        else:
+            payload = _visit_without_device(
+                sid, first_at, last_at, seen_user, seen_member, bool(seen_guest)
+            )
+        key = payload["session_id"]
+        events, first, last, errors = activity.get(key, (0, None, None, 0))
         payload["events"] = events
+        payload["errors"] = broke.get(key, 0)
         payload["failed_requests"] = errors
         payload["did"] = {
             "chat_turns": 0,
@@ -4394,10 +4542,10 @@ async def session_board(
             "down_reasons": [],
             "frustrated_clicks": 0,
             "failed_turns": 0,
-            **done.get(row.session_id, {}),
+            **done.get(key, {}),
         }
-        span_start = first or row.started_at
-        span_end = last or row.last_seen_at
+        span_start = first or (device.started_at if device is not None else first_at)
+        span_end = last or (device.last_seen_at if device is not None else last_at)
         payload["duration_seconds"] = (
             int((span_end - span_start).total_seconds())
             if span_start and span_end
@@ -4413,7 +4561,10 @@ async def session_board(
 
     return {
         **window,
-        "total": int(total or 0),
+        "total": total,
+        # Of `total`, the visits listed from their activity alone. The device
+        # breakdowns below describe the others.
+        "without_device": without_device,
         # Excluded from every figure above unless asked for. Shown so a big
         # gap between traffic and sessions has a visible explanation.
         "bots": int(bots or 0),
@@ -4434,8 +4585,77 @@ async def session_board(
     }
 
 
+def _visit_without_device(
+    session_id: str,
+    first_at: Optional[datetime],
+    last_at: Optional[datetime],
+    user_id: Optional[str],
+    member_id: Optional[str],
+    is_guest: bool,
+) -> Dict[str, Any]:
+    """A board row for a visit known only from what it did.
+
+    The same keys as a device record's row, so a console reads one shape; the
+    device half is honestly empty rather than guessed.
+    """
+    return {
+        "session_id": session_id,
+        "has_device": False,
+        "started_at": first_at.isoformat() if first_at else None,
+        "last_seen_at": last_at.isoformat() if last_at else None,
+        "user_id": user_id,
+        "member_id": member_id,
+        "is_guest": is_guest,
+        "app": None,
+        "client": None,
+        "release": None,
+        "browser": None,
+        "browser_version": None,
+        "os": None,
+        "os_version": None,
+        "device_type": None,
+        "is_bot": False,
+        "screen": None,
+        "viewport": None,
+        "screen_w": None,
+        "screen_h": None,
+        "viewport_w": None,
+        "viewport_h": None,
+        "device_pixel_ratio": None,
+        "color_scheme": None,
+        "reduced_motion": None,
+        "ip_prefix": None,
+        "country": None,
+        "timezone": None,
+        "connection": None,
+        "locale": None,
+        "events": 0,
+        "errors": 0,
+        "pages": 0,
+    }
+
+
+def _errors_told_once(errors: List[Any]) -> List[Dict[str, Any]]:
+    """A session's browser errors, each distinct one once with how often.
+
+    One image that fails to load on a page somebody keeps returning to is one
+    thing to fix, not twelve rows to read past. Grouped by the fingerprint the
+    recorder already gives a failure, in the order each was first seen.
+    """
+    told: Dict[str, Dict[str, Any]] = {}
+    for error in errors:
+        key = error.fingerprint or f"{error.kind}|{error.name}|{error.message}"
+        found = told.get(key)
+        if found is None:
+            found = told[key] = {**error.to_dict(), "repeats": 0, "last_occurred_at": None}
+        found["repeats"] += 1
+        found["last_occurred_at"] = error.occurred_at.isoformat() if error.occurred_at else None
+    return list(told.values())
+
+
 async def session_device(session_id: str) -> Optional[Dict[str, Any]]:
     """The machine one session ran on, and what broke on it."""
+    from analytics.noise import expected_answer_copy, recorder_delivery
     from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ClientError, ClientSession, UIInteraction, WebVital
 
@@ -4445,13 +4665,23 @@ async def session_device(session_id: str) -> Optional[Dict[str, Any]]:
             (
                 await db.execute(
                     select(ClientError)
-                    .where(ClientError.client_session_id == session_id)
+                    .where(
+                        ClientError.client_session_id == session_id,
+                        ~recorder_delivery(ClientError),
+                        ~expected_answer_copy(ClientError),
+                    )
                     .order_by(ClientError.occurred_at.asc())
-                    .limit(50)
+                    .limit(500)
                 )
             )
             .scalars()
             .all()
+        )
+        undelivered = await db.scalar(
+            select(func.count()).where(
+                ClientError.client_session_id == session_id,
+                recorder_delivery(ClientError),
+            )
         )
         vitals = (
             await db.execute(
@@ -4481,12 +4711,22 @@ async def session_device(session_id: str) -> Optional[Dict[str, Any]]:
             )
         ).all()
 
-    if row is None and not errors:
+    if row is None and not errors and not undelivered:
         return None
 
+    device = row.to_dict() if row is not None else None
+    if device is not None:
+        # The record's own tally counts every undelivered batch; the header
+        # that shows it sits above a list that leaves them out.
+        device["errors"] = len(errors)
+
     return {
-        "device": row.to_dict() if row is not None else None,
-        "errors": [error.to_dict() for error in errors],
+        "device": device,
+        "errors": _errors_told_once(errors)[:50],
+        # How many batches of its own recording the browser could not deliver.
+        # Not an error of the product: it says this visit's page views and
+        # clicks are incomplete, usually because an extension blocks them.
+        "undelivered_batches": int(undelivered or 0),
         "vitals": [
             {"metric": m, "path": p, "value": float(v), "rating": r}
             for m, p, v, r in vitals
@@ -4522,13 +4762,20 @@ async def error_groups(
     two hundred people is an incident, and an occurrence count puts them the
     wrong way round.
     """
+    from analytics.noise import recorder_delivery
     from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ClientError, ErrorGroup
 
     window = _window(days, since, until)
     size = _clamp(limit, 50, 200)
 
-    filters = [ErrorGroup.last_seen_at >= window.since]
+    # A browser that could not post its own page views is not a failure of
+    # the product, and as a group it outranked most that were: it repeats on
+    # every batch for anybody whose browser blocks the address.
+    filters = [
+        ErrorGroup.last_seen_at >= window.since,
+        ~recorder_delivery(ErrorGroup, ErrorGroup.culprit),
+    ]
     if status:
         filters.append(ErrorGroup.status == status)
     if app:
@@ -4549,7 +4796,10 @@ async def error_groups(
         )
         total = await db.scalar(select(func.count()).select_from(ErrorGroup).where(*filters))
 
-        in_window = ClientError.occurred_at.between(window.since, window.until)
+        in_window = and_(
+            ClientError.occurred_at.between(window.since, window.until),
+            ~recorder_delivery(ClientError),
+        )
         totals = (
             await db.execute(
                 select(
@@ -5317,6 +5567,370 @@ async def conversation_transcript(session_id: str) -> Dict[str, Any]:
     if not result["available"]:
         result["reason"] = "FoodChat returned nothing for this conversation."
     return result
+
+
+#: FoodChat's own events: what a conversation is made of.
+_CHAT_EVENTS = ("chat.turn", "chat.plan_generated", "chat.plan_saved")
+
+#: What a conversations list may be narrowed to, by how it went.
+CONVERSATION_OUTCOMES = ("failed", "plans", "no_plan", "saved", "rated_down")
+
+
+async def foodchat_conversations(
+    *,
+    days: int = 30,
+    limit: int = 50,
+    offset: int = 0,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    intent: Optional[str] = None,
+    outcome: Optional[str] = None,
+    who: Optional[str] = None,
+    search: Optional[str] = None,
+    min_turns: Optional[int] = None,
+) -> Dict[str, Any]:
+    """FoodChat conversations, one row each, newest first.
+
+    A conversation could only be reached through the visit it happened in:
+    find the visit on the board, open its story, find the FoodChat chapter. To
+    a reviewer of FoodChat the conversation is the unit, and there was no
+    list of them — nor any way to say "the ones that made no plan" or "the
+    ones where a turn failed" without opening every visit.
+
+    Built from what FoodChat reports about each turn (the intent it read, how
+    the turn ended, how long it took, the plan it made), so a row is how the
+    conversation went and never what was said. The words are one read further,
+    per conversation, and that read is recorded.
+
+    A conversation is in the window when its last activity is. Its counts are
+    of the whole conversation, so one that began before the window is not
+    shown cut in half.
+    """
+    from sqlalchemy import case, literal, or_
+    from sqlalchemy.dialects.postgresql import aggregate_order_by
+
+    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
+    from sql import ActivityEvent, FeedbackRecord, LLMUsage
+
+    window = _window(days, since, until)
+    size, start = _page(limit, offset, 50, 1000)
+
+    event = ActivityEvent
+    conversation_id = event.props["session_id"].astext
+    is_turn = event.event_type == "chat.turn"
+    made_plan = event.event_type == "chat.plan_generated"
+    how_it_ended = func.coalesce(event.props["outcome"].astext, "ok")
+    read_as = event.props["intent"].astext
+    took = event.props["latency_ms"].astext
+    latency = case((took.op("~")(r"^[0-9]+(\.[0-9]+)?$"), took.cast(Numeric)), else_=None)
+    # A refused or failed turn was routed nowhere; in a path it is the step.
+    step = case((how_it_ended != "ok", how_it_ended), else_=read_as)
+
+    # Who was talking is on the gateway's rows for the same visit: FoodChat's
+    # own reports do not all say whether the caller was a guest.
+    guest_visits = select(event.client_session_id).where(
+        event.client_session_id.isnot(None),
+        event.is_guest.is_(True),
+        event.occurred_at >= window.since,
+    )
+    unhappy_visits = select(FeedbackRecord.client_session_id).where(
+        FeedbackRecord.client_session_id.isnot(None),
+        FeedbackRecord.target_type == "chat_message",
+        FeedbackRecord.rating_value.in_(_NEGATIVE_VALUES),
+    )
+
+    conv = (
+        select(
+            conversation_id.label("id"),
+            func.min(event.occurred_at).label("first_at"),
+            func.max(event.occurred_at).label("last_at"),
+            func.count().filter(is_turn).label("turns"),
+            func.count().filter(is_turn, how_it_ended == "error").label("failed"),
+            func.count().filter(is_turn, how_it_ended == "busy").label("busy"),
+            func.count().filter(made_plan).label("plans"),
+            func.count()
+            .filter(made_plan, event.props["refinement"].astext == "true")
+            .label("refined"),
+            func.count().filter(event.event_type == "chat.plan_saved").label("saved"),
+            func.avg(latency).filter(is_turn).label("avg_latency"),
+            func.max(latency).filter(is_turn).label("max_latency"),
+            func.array_agg(aggregate_order_by(step, event.occurred_at.asc(), event.id.asc()))
+            .filter(is_turn)
+            .label("steps"),
+            func.array_agg(func.distinct(read_as))
+            .filter(is_turn, read_as.isnot(None))
+            .label("intents"),
+            func.array_agg(func.distinct(event.client_session_id))
+            .filter(event.client_session_id.isnot(None))
+            .label("visits"),
+            func.array_agg(func.distinct(event.request_id))
+            .filter(is_turn, event.request_id.isnot(None))
+            .label("requests"),
+            func.bool_or(
+                func.coalesce(event.is_guest, False)
+                | event.client_session_id.in_(guest_visits)
+            ).label("guest"),
+            func.bool_or(event.client_session_id.in_(unhappy_visits)).label("unhappy"),
+            func.max(event.user_id).label("user_id"),
+        )
+        .where(event.event_type.in_(_CHAT_EVENTS), conversation_id.isnot(None))
+        .group_by(conversation_id)
+        .subquery("conv")
+    )
+
+    in_window = conv.c.last_at.between(window.since, window.until)
+    filters = [in_window]
+    if intent:
+        filters.append(literal(intent) == func.any(conv.c.intents))
+    if outcome == "failed":
+        filters.append(conv.c.failed > 0)
+    elif outcome == "plans":
+        filters.append(conv.c.plans > 0)
+    elif outcome == "no_plan":
+        filters.append(conv.c.plans == 0)
+    elif outcome == "saved":
+        filters.append(conv.c.saved > 0)
+    elif outcome == "rated_down":
+        filters.append(conv.c.unhappy.is_(True))
+    if who == "guests":
+        filters.append(conv.c.guest.is_(True))
+    elif who == "signed_in":
+        filters.append(func.coalesce(conv.c.guest, False).is_(False))
+    if search and search.strip():
+        # A conversation's id, or the reference of a visit it happened in:
+        # whichever of the two somebody is holding.
+        term = search.strip()
+        filters.append(
+            or_(
+                conv.c.id.ilike(f"{term}%"),
+                func.array_to_string(conv.c.visits, " ").ilike(f"%{term}%"),
+            )
+        )
+    if min_turns:
+        filters.append(conv.c.turns >= max(1, int(min_turns)))
+
+    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+        summed = (
+            await db.execute(
+                select(
+                    func.count(),
+                    func.coalesce(func.sum(conv.c.turns), 0),
+                    func.coalesce(func.sum(conv.c.failed), 0),
+                    func.coalesce(func.sum(conv.c.plans), 0),
+                    func.coalesce(func.sum(conv.c.saved), 0),
+                    func.count().filter(conv.c.plans > 0),
+                    func.count().filter(conv.c.saved > 0),
+                    func.count().filter(conv.c.failed > 0),
+                    func.count().filter(conv.c.guest.is_(True)),
+                    func.count().filter(conv.c.unhappy.is_(True)),
+                    func.percentile_cont(0.5).within_group(conv.c.avg_latency),
+                ).where(*filters)
+            )
+        ).one()
+        rows = (
+            await db.execute(
+                select(conv)
+                .where(*filters)
+                .order_by(conv.c.last_at.desc(), conv.c.id.asc())
+                .limit(size)
+                .offset(start)
+            )
+        ).all()
+
+        # What FoodChat read turns as, across the period (not the filtered
+        # set), so the list can offer each as a filter with its size.
+        intents = (
+            await db.execute(
+                select(read_as, func.count(func.distinct(conversation_id)), func.count())
+                .where(
+                    is_turn,
+                    conversation_id.isnot(None),
+                    event.occurred_at.between(window.since, window.until),
+                )
+                .group_by(read_as)
+                .order_by(func.count(func.distinct(conversation_id)).desc())
+                .limit(40)
+            )
+        ).all()
+
+        requests = [rid for row in rows for rid in (row.requests or [])]
+        visits = sorted({sid for row in rows for sid in (row.visits or [])})
+        spend: Dict[str, Any] = {}
+        if requests:
+            spend = {
+                rid: (int(calls or 0), float(cost or 0))
+                for rid, calls, cost in (
+                    await db.execute(
+                        select(LLMUsage.request_id, func.count(), func.sum(LLMUsage.cost_usd))
+                        .where(LLMUsage.request_id.in_(requests))
+                        .group_by(LLMUsage.request_id)
+                    )
+                ).all()
+            }
+        ratings = []
+        if visits:
+            ratings = (
+                await db.execute(
+                    select(
+                        FeedbackRecord.client_session_id,
+                        FeedbackRecord.occurred_at,
+                        FeedbackRecord.rating_value,
+                        FeedbackRecord.reason,
+                        FeedbackRecord.comment,
+                    )
+                    .where(
+                        FeedbackRecord.client_session_id.in_(visits),
+                        FeedbackRecord.target_type == "chat_message",
+                    )
+                    .order_by(FeedbackRecord.occurred_at.asc())
+                )
+            ).all()
+
+    conversations = [_conversation_row(row, spend) for row in rows]
+    _attach_chat_ratings(conversations, rows, ratings)
+
+    return {
+        **window,
+        "total": int(summed[0] or 0),
+        "offset": start,
+        "limit": size,
+        "totals": {
+            "conversations": int(summed[0] or 0),
+            "turns": int(summed[1] or 0),
+            "failed_turns": int(summed[2] or 0),
+            "plans_generated": int(summed[3] or 0),
+            "plans_saved": int(summed[4] or 0),
+            "with_a_plan": int(summed[5] or 0),
+            "with_a_saved_plan": int(summed[6] or 0),
+            "with_a_failed_turn": int(summed[7] or 0),
+            "by_guests": int(summed[8] or 0),
+            "rated_down": int(summed[9] or 0),
+            # The middle conversation's average wait for a reply.
+            "median_latency_ms": int(summed[10]) if summed[10] is not None else None,
+        },
+        "intents": [
+            {"intent": name, "conversations": int(n or 0), "turns": int(turns or 0)}
+            for name, n, turns in intents
+            if name
+        ],
+        "conversations": conversations,
+    }
+
+
+def _conversation_row(row: Any, spend: Dict[str, Any]) -> Dict[str, Any]:
+    """One conversation as the list shows it: how it went, never what was said."""
+    calls = sum(spend.get(rid, (0, 0.0))[0] for rid in (row.requests or []))
+    cost = sum(spend.get(rid, (0, 0.0))[1] for rid in (row.requests or []))
+    return {
+        "conversation_id": row.id,
+        "started_at": _iso(row.first_at),
+        "ended_at": _iso(row.last_at),
+        "duration_seconds": (
+            int((row.last_at - row.first_at).total_seconds())
+            if row.first_at and row.last_at
+            else None
+        ),
+        "turns": int(row.turns or 0),
+        "failed_turns": int(row.failed or 0),
+        "busy_turns": int(row.busy or 0),
+        "plans_generated": int(row.plans or 0),
+        "plans_refined": int(row.refined or 0),
+        "plans_saved": int(row.saved or 0),
+        "path": _collapse(list(row.steps or [])),
+        "intents": sorted(name for name in (row.intents or []) if name),
+        "avg_latency_ms": int(row.avg_latency) if row.avg_latency is not None else None,
+        "max_latency_ms": int(row.max_latency) if row.max_latency is not None else None,
+        # The visits it happened in: where its story is, and how a reference
+        # quoted from a page footer finds it.
+        "visits": sorted(row.visits or []),
+        "who": "guest" if row.guest else "signed_in",
+        # Present only where the person agreed to be identified.
+        "user_id": row.user_id,
+        "llm_calls": calls,
+        "cost_usd": round(cost, 6),
+        "rated_up": 0,
+        "rated_down": 0,
+        "down_reasons": [],
+    }
+
+
+def _attach_chat_ratings(
+    conversations: List[Dict[str, Any]], rows: List[Any], ratings: List[Any]
+) -> None:
+    """Hang each chat rating on the conversation it was most likely about.
+
+    A rating names a message and the visit it was left in, not a conversation.
+    It goes to the conversation that was under way in that visit when it was
+    left: the latest one there that had already begun.
+    """
+    by_visit: Dict[str, List[Any]] = {}
+    for index, row in enumerate(rows):
+        for visit in row.visits or []:
+            by_visit.setdefault(visit, []).append((row.first_at, index))
+    for visit, at, value, reason, comment in ratings:
+        begun = [
+            (first, index)
+            for first, index in by_visit.get(visit, [])
+            if first is None or at is None or first <= at
+        ] or by_visit.get(visit, [])
+        if not begun:
+            continue
+        _first, index = max(
+            begun, key=lambda pair: pair[0] or datetime.min.replace(tzinfo=timezone.utc)
+        )
+        target = conversations[index]
+        if value in _NEGATIVE_VALUES:
+            target["rated_down"] += 1
+            said = (comment or reason or "").strip()
+            if said and len(target["down_reasons"]) < 2:
+                target["down_reasons"].append(said[:120])
+        elif value:
+            target["rated_up"] += 1
+
+
+#: Conversations read from FoodChat at once while an export is assembled.
+EXPORT_CONCURRENCY = 4
+
+
+async def conversations_with_transcripts(
+    conversations: List[Dict[str, Any]],
+):
+    """Each conversation with what was said in it, in the order given.
+
+    For an export: the list's row, then FoodChat's own record of the
+    conversation (its messages, and every plan with what it was asked for).
+    Read a few at a time so a long export is not one conversation per round
+    trip, and in order so the file reads like the list it came from. A
+    conversation FoodChat no longer holds is still a line, saying so.
+    """
+    import asyncio
+
+    for begin in range(0, len(conversations), EXPORT_CONCURRENCY):
+        batch = conversations[begin:begin + EXPORT_CONCURRENCY]
+        reads = await asyncio.gather(
+            *(conversation_transcript(row["conversation_id"]) for row in batch)
+        )
+        for row, read in zip(batch, reads):
+            transcript = read.get("transcript") or {}
+            yield {
+                **row,
+                "available": bool(read.get("available")),
+                "reason": read.get("reason"),
+                "truncated": bool(transcript.get("truncated")),
+                "messages": [
+                    {
+                        "id": message.get("id"),
+                        "role": message.get("role"),
+                        "content": message.get("content"),
+                        "truncated": bool(message.get("truncated")),
+                        "intent": message.get("intent"),
+                        "plan_id": message.get("plan_id"),
+                        "timestamp": message.get("timestamp"),
+                    }
+                    for message in transcript.get("messages") or []
+                ],
+                "plans": transcript.get("plans") or [],
+            }
 
 
 async def complaint_counts(target_type: str, target_ids: List[str]) -> Dict[str, Dict[str, int]]:
