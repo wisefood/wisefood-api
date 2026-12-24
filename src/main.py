@@ -197,6 +197,12 @@ class Config:
         # else is a send from our domain on their say-so, which is a spam
         # relay if it is unbounded.
         self.settings["MAIL_DAILY_LIMIT"] = int(os.getenv("MAIL_DAILY_LIMIT", 20))
+        # The same per client address, and for the platform as a whole: what
+        # any number of accounts together can make our domain send in a day.
+        self.settings["MAIL_IP_DAILY_LIMIT"] = int(os.getenv("MAIL_IP_DAILY_LIMIT", 40))
+        self.settings["MAIL_GLOBAL_DAILY_LIMIT"] = int(
+            os.getenv("MAIL_GLOBAL_DAILY_LIMIT", 1000)
+        )
         # Who experimental reminders go to when the console names nobody: the
         # deployment's administrator (config.admin.email in platform-deployment).
         self.settings["ADMIN_EMAIL"] = os.getenv("ADMIN_EMAIL", "").strip()
