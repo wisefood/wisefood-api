@@ -153,10 +153,11 @@ async def deny_guests(payload: Dict[str, Any] = Depends(auth())) -> None:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """The client address, trusting X-Forwarded-For only from our own
+    proxies (GW-9). See clientip.py."""
+    from clientip import client_ip
+
+    return client_ip(request) or "unknown"
 
 
 def ip_rate_limit(
@@ -179,6 +180,33 @@ def ip_rate_limit(
         if count > effective_limit:
             raise RateLimitError(
                 detail="Too many requests — please try again later."
+            )
+
+    return dependency
+
+
+def global_rate_limit(
+    category: str, limit: int, window_seconds: int
+) -> Callable[..., Any]:
+    """Dependency capping a route for everybody together.
+
+    For anonymous routes that draw on a shared pool: guest creation fills a
+    fixed number of guest slots, so even with honest per-IP limits forty
+    addresses could fill it. RATE_LIMIT_<CATEGORY> overrides the limit.
+    """
+
+    async def dependency() -> None:
+        env_key = f"RATE_LIMIT_{category.upper()}"
+        try:
+            effective_limit = int(os.getenv(env_key, limit))
+        except ValueError:
+            effective_limit = limit
+        window = int(time.time()) // window_seconds
+        count = await incr_counter(f"ratelimit:{category}:all:{window}", window_seconds)
+        if count > effective_limit:
+            raise RateLimitError(
+                detail="Too many requests — please try again later.",
+                retry_after=window_seconds,
             )
 
     return dependency

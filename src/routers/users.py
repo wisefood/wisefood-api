@@ -42,16 +42,14 @@ def client_ip(request: Request) -> Optional[str]:
     """
     Best-effort client IP for consent audit records.
 
-    The API is deployed behind nginx-ingress, which appends the original
-    client address to X-Forwarded-For; the FIRST entry of that header is the
-    real client. When the header is absent (e.g. direct access in local
-    development) fall back to the socket peer address. Returns None only if
-    neither is available (e.g. some test clients).
+    X-Forwarded-For is read only when the socket peer is one of our own
+    proxies, and from the right: the first entry is whatever the client
+    wrote, which made the audit trail forgeable (GW-9). See clientip.py.
+    Returns None only if no address is available (e.g. some test clients).
     """
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else None
+    from clientip import client_ip as _resolve_client_ip
+
+    return _resolve_client_ip(request)
 
 
 # ========== Account Erasure ==========

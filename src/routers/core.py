@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Request, Depends
 from routers.generic import render
 from auth import auth
-from budget import ip_rate_limit
+from budget import global_rate_limit, ip_rate_limit
 from schemas import LoginSchema, MTMSchema
 import kutils
 from exceptions import AuthenticationError, AuthorizationError
@@ -74,7 +74,12 @@ def mtm_login(request: Request, creds: MTMSchema):
 
 @router.post(
     "/guest",
-    dependencies=[Depends(ip_rate_limit("guest_create", limit=5, window_seconds=3600))],
+    dependencies=[
+        Depends(ip_rate_limit("guest_create", limit=5, window_seconds=3600)),
+        # The guest pool is shared: honest per-IP limits alone still let a few
+        # dozen addresses fill it and lock everyone else out (GW-9).
+        Depends(global_rate_limit("guest_create_all", limit=30, window_seconds=60)),
+    ],
 )
 @render()
 async def guest_login(request: Request):
