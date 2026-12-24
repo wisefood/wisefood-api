@@ -121,6 +121,28 @@ class Config:
             ).split(",")
             if aud.strip()
         ]
+        # Clients whose CLIENT roles count as WiseFood roles, on top of realm
+        # roles. Defaults to this API's own client; roles another application
+        # in the realm defines never count.
+        self.settings["KEYCLOAK_ROLE_CLIENTS"] = [
+            client.strip()
+            for client in os.getenv(
+                "KEYCLOAK_ROLE_CLIENTS", self.settings["KEYCLOAK_CLIENT_ID"]
+            ).split(",")
+            if client.strip()
+        ]
+        # Clients a token may have been issued to (its `azp`). The realm is
+        # shared with other applications; a token minted for one of them is not
+        # a WiseFood token even though it carries the `account` audience. Set
+        # to an empty string to switch the check off.
+        self.settings["KEYCLOAK_ALLOWED_AZP"] = [
+            client.strip()
+            for client in os.getenv(
+                "KEYCLOAK_ALLOWED_AZP",
+                "wisefood-ui,wisefood-api,foodchat,foodscholar,recipewrangler",
+            ).split(",")
+            if client.strip()
+        ]
         # Platform services that may log in through POST /system/mtm. Each one
         # must still prove its own client secret to Keycloak first.
         self.settings["MTM_TRUSTED_CLIENTS"] = [

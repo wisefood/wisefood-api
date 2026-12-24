@@ -349,6 +349,18 @@ class RequestContextMiddleware:
         except Exception:
             return None
 
+    @staticmethod
+    def _issued_to_us(payload: Dict[str, Any]) -> bool:
+        """The same `azp` rule route auth applies (GW-6)."""
+        try:
+            from auth import azp_allowed
+        except Exception:
+            return True
+        try:
+            return bool(azp_allowed(payload))
+        except Exception:
+            return True
+
     async def _resolve(self, headers: Headers) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """(status, payload) for this request's bearer token.
 
@@ -382,7 +394,7 @@ class RequestContextMiddleware:
         status, payload = tokencache.UNAVAILABLE, None
         try:
             result = await run_in_threadpool(kutils.get_user_by_token, token)
-            if isinstance(result, dict):
+            if isinstance(result, dict) and self._issued_to_us(result):
                 status, payload = tokencache.OK, result
             else:
                 status = tokencache.INACTIVE

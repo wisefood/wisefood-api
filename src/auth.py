@@ -128,7 +128,7 @@ async def api_verify_token(token: str) -> Dict[str, Any]:
         last_err: Optional[Exception] = None
         for aud in accepted_audiences:
             try:
-                return jwt.decode(
+                claims = jwt.decode(
                     token,
                     rsa_key,
                     algorithms=["RS256"],
@@ -138,6 +138,11 @@ async def api_verify_token(token: str) -> Dict[str, Any]:
             except JWTError as e:
                 last_err = e
                 continue
+            if not azp_allowed(claims):
+                raise AuthenticationError(
+                    detail="Bearer token was not issued for this application"
+                )
+            return claims
 
         raise AuthenticationError(
             detail="Bearer token could not be verified"
@@ -172,18 +177,55 @@ def _parse_permissions(perms: Optional[Union[str, Iterable[str]]]) -> List[str]:
     return [str(p).strip().lower() for p in perms if str(p).strip()]
 
 
+def _role_clients() -> List[str]:
+    """The clients whose client roles count as WiseFood roles.
+
+    KEYCLOAK_ROLE_CLIENTS, defaulting to this API's own client. The UI reads
+    realm roles only, so that is where admin/expert/agent/guest live.
+    """
+    configured = config.settings.get("KEYCLOAK_ROLE_CLIENTS")
+    if configured:
+        return list(configured)
+    own = config.settings.get("KEYCLOAK_CLIENT_ID") or "wisefood-api"
+    return [own]
+
+
 def _extract_roles(payload: Dict[str, Any]) -> List[str]:
+    """Realm roles plus the client roles of this API's own client(s) only.
+
+    This used to merge the roles of every client in the token, because a
+    `getattr` on the settings dict always returned None (GW-6): a role
+    called `admin` on any other application in the realm made its holder a
+    WiseFood admin here and in RecipeWrangler.
+    """
     roles: List[str] = []
     realm = payload.get("realm_access") or {}
     roles += realm.get("roles") or []
     resource_access = payload.get("resource_access") or {}
-    client_id = getattr(config.settings, "KEYCLOAK_CLIENT_ID", None)
-    if client_id and client_id in resource_access:
-        roles += resource_access[client_id].get("roles") or []
-    else:
-        for v in resource_access.values():
-            roles += v.get("roles") or []
+    if isinstance(resource_access, dict):
+        for client_id in _role_clients():
+            access = resource_access.get(client_id)
+            if isinstance(access, dict):
+                roles += access.get("roles") or []
     return sorted({str(r).strip().lower() for r in roles if r})
+
+
+def azp_allowed(payload: Dict[str, Any]) -> bool:
+    """Whether the token was issued to one of the platform's own clients.
+
+    The realm is shared with other applications (MinIO, the Keycloak console),
+    and the `account` audience is on almost every token in it, so the
+    audience alone does not say the token was meant for WiseFood. The
+    authorized party (`azp`) does. KEYCLOAK_ALLOWED_AZP set to an empty value
+    switches the check off.
+    """
+    allowed = config.settings.get("KEYCLOAK_ALLOWED_AZP")
+    if allowed is None:
+        allowed = ["wisefood-ui", "wisefood-api", "foodchat", "foodscholar", "recipewrangler"]
+    if not allowed:
+        return True
+    azp = payload.get("azp") or payload.get("client_id")
+    return isinstance(azp, str) and azp in allowed
 
 
 def _check_permissions(user_roles: List[str], required: List[str], match: str) -> bool:

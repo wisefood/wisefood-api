@@ -23,7 +23,7 @@ def _b64(data: dict) -> str:
 
 
 def token_for(sub: str, roles=(), **claims) -> str:
-    payload = {"sub": sub, "realm_access": {"roles": list(roles)}, **claims}
+    payload = {"sub": sub, "azp": "wisefood-ui", "realm_access": {"roles": list(roles)}, **claims}
     header = {"alg": "RS256", "kid": "test-key", "typ": "JWT"}
     return f"{_b64(header)}.{_b64(payload)}.c2ln"
 
