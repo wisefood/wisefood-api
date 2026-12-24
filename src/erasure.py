@@ -133,7 +133,10 @@ async def purge_user(
 
     if delete_account:
         try:
-            KEYCLOAK_ADMIN_CLIENT().delete_user(user_id)
+            from starlette.concurrency import run_in_threadpool
+
+            # Blocking Keycloak call; off the event loop (GW-3).
+            await run_in_threadpool(KEYCLOAK_ADMIN_CLIENT().delete_user, user_id)
             summary["account_deleted"] = True
         except Exception:
             logger.warning("Erasure %s: account deletion failed", user_id, exc_info=True)

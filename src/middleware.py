@@ -19,7 +19,6 @@ makes the request anonymous, exactly as before.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -28,6 +27,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 
 import context
+import tokencache
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +73,10 @@ _MAINTENANCE_OPEN = (
     "/docs",
     "/openapi.json",
 )
-#: How long a FAILED introspection is remembered. See `_token_payload`.
-_FAILURE_TTL = 3.0
+#: How long a token Keycloak called inactive is remembered. See `_resolve`.
+_FAILURE_TTL = 10.0
+#: How long "Keycloak could not be asked" is remembered.
+_UNAVAILABLE_TTL = 2.0
 
 
 async def _send_json(send, status: int, body: dict, extra_headers=None) -> None:
@@ -101,12 +103,11 @@ async def _send_json(send, status: int, body: dict, extra_headers=None) -> None:
 class RequestContextMiddleware:
     """Bind :mod:`context` for the lifetime of one HTTP request."""
 
-    def __init__(self, app, *, introspect_ttl: float = 30.0, cache_max: int = 2048):
+    def __init__(self, app, *, introspect_ttl: float = 30.0, cache=None):
         self.app = app
-        self._ttl = introspect_ttl
-        self._cache_max = cache_max
-        # token digest -> (monotonic timestamp, payload | None, ttl)
-        self._cache: Dict[str, Tuple[float, Optional[Dict[str, Any]], float]] = {}
+        self._ttl = min(float(introspect_ttl), tokencache.MAX_TTL_SECONDS)
+        # Shared, bounded, LRU: see tokencache.py.
+        self._cache = cache if cache is not None else tokencache.INTROSPECTION
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -122,7 +123,7 @@ class RequestContextMiddleware:
             context.clean_id(headers.get(context.REQUEST_ID_HEADER))
             or context.new_request_id()
         )
-        payload = await self._token_payload(headers)
+        status, payload = await self._resolve(headers)
 
         tokens = context.bind(
             request_id=request_id,
@@ -136,8 +137,13 @@ class RequestContextMiddleware:
             user_sub=self._sub(payload),
             user_roles=self._roles(payload),
         )
-        # `request.state.request_id` is what routers/generic.py reads.
-        scope.setdefault("state", {})["request_id"] = request_id
+        # `request.state.request_id` is what routers/generic.py reads. The
+        # resolved caller rides along so routes never introspect again:
+        # `kutils.current_user(request)` and friends read it from here.
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        state["wf_token_status"] = status
+        state["wf_token_payload"] = payload
 
         # Maintenance: admins through, everyone else told plainly. Read from
         # the settings cache, never the database — this runs on every request.
@@ -343,56 +349,60 @@ class RequestContextMiddleware:
         except Exception:
             return None
 
-    async def _token_payload(self, headers: Headers) -> Optional[Dict[str, Any]]:
-        """The introspected token payload, or None for an anonymous request.
+    async def _resolve(self, headers: Headers) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """(status, payload) for this request's bearer token.
 
-        Introspection is a blocking network call, so it runs off the event loop
-        and its result is cached briefly. Both matter: before this it ran inline
-        on every authenticated request, stalling the loop for a Keycloak
-        round-trip. The TTL matches the one `auth._introspect_active` already
-        accepts for the same trade-off. Failures are cached too, so an invalid
-        token cannot be used to hammer Keycloak.
+        status is None for a request without one, otherwise one of
+        tokencache.OK / INACTIVE / UNAVAILABLE / REJECTED; payload is the
+        introspected token for OK and None otherwise.
+
+        A string that is not a plausible token (not a JWT, long expired, or
+        not signed by the realm's keys) is never sent to Keycloak, so
+        anonymous junk cannot be turned into Keycloak load (GW-3). A plausible
+        one is introspected off the event loop and the answer cached, keyed by
+        the token's hash, for at most a minute and never past its expiry.
         """
         authorization = headers.get("authorization") or ""
         if not authorization.lower().startswith("bearer "):
-            return None
+            return None, None
         token = authorization.split(" ", 1)[1].strip()
         if not token:
-            return None
+            return None, None
 
-        key = hashlib.sha256(token.encode()).hexdigest()
-        now = time.monotonic()
-        hit = self._cache.get(key)
-        if hit is not None and (now - hit[0]) < hit[2]:
-            return hit[1]
+        key = tokencache.digest(token)
+        hit, cached = self._cache.get(key)
+        if hit:
+            return cached
+
+        if not await tokencache.plausible(token):
+            return tokencache.REJECTED, None
 
         import kutils
 
+        status, payload = tokencache.UNAVAILABLE, None
         try:
-            payload = await run_in_threadpool(kutils.get_user_by_token, token)
-        except Exception:
-            payload = None
-        if not isinstance(payload, dict):
-            payload = None
+            result = await run_in_threadpool(kutils.get_user_by_token, token)
+            if isinstance(result, dict):
+                status, payload = tokencache.OK, result
+            else:
+                status = tokencache.INACTIVE
+        except Exception as exc:
+            from exceptions import AuthenticationError
 
-        # A failure is remembered only briefly. Long enough that an invalid
-        # token cannot be used to hammer Keycloak, short enough that a blip
-        # does not leave a signed-in user anonymous — and RecipeWrangler hiding
-        # their own recipes from them — for the full TTL.
-        self._remember(key, now, payload, ttl=self._ttl if payload else _FAILURE_TTL)
-        return payload
+            status = (
+                tokencache.INACTIVE
+                if isinstance(exc, AuthenticationError)
+                else tokencache.UNAVAILABLE
+            )
 
-    def _remember(
-        self, key: str, now: float, payload: Optional[Dict[str, Any]], ttl: float
-    ) -> None:
-        if len(self._cache) >= self._cache_max:
-            expired = [
-                k for k, (ts, _, entry_ttl) in self._cache.items() if (now - ts) >= entry_ttl
-            ]
-            for k in expired:
-                self._cache.pop(k, None)
-            if len(self._cache) >= self._cache_max:
-                # Guest tokens churn; a full cache of live entries is better
-                # dropped wholesale than grown without bound.
-                self._cache.clear()
-        self._cache[key] = (now, payload, ttl)
+        if status == tokencache.OK:
+            ttl = tokencache.ttl_for(payload, self._ttl)
+        elif status == tokencache.INACTIVE:
+            # Long enough that a dead token cannot be used to hammer Keycloak.
+            ttl = _FAILURE_TTL
+        else:
+            # Short: a blip must not leave a signed-in user anonymous (and
+            # RecipeWrangler hiding their own recipes from them) for long.
+            ttl = _UNAVAILABLE_TTL
+        self._cache.put(key, (status, payload), ttl)
+        return status, payload

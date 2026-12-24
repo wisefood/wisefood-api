@@ -48,12 +48,15 @@ def stub_auth(monkeypatch):
 
     monkeypatch.setattr(auth, "api_verify_token", fake_verify)
     monkeypatch.setattr(kutils, "get_user_by_token", lambda token: payload_of(token))
-    try:
-        import tokencache
+    import tokencache
 
-        tokencache.INTROSPECTION.clear()
-    except ImportError:
-        pass
+    async def signed(token, header):
+        return True
+
+    # The realm's keys are not reachable from a test; signature checking has
+    # its own tests (test_blocking_io.py).
+    monkeypatch.setattr(tokencache, "verify_signature", signed)
+    tokencache.INTROSPECTION.clear()
     return fake_verify
 
 

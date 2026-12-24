@@ -102,6 +102,18 @@ class Config:
             "KEYCLOAK_CLIENT_SECRET", "secret"
         )
         self.settings["KEYCLOAK_POOL_SIZE"] = int(os.getenv("KEYCLOAK_POOL_SIZE", 5))
+        # Per-call timeout for every Keycloak request (python-keycloak's own
+        # default is 60 s). Every call runs off the event loop now, but a slow
+        # Keycloak still holds a threadpool slot for this long.
+        self.settings["KEYCLOAK_TIMEOUT_SECONDS"] = int(
+            os.getenv("KEYCLOAK_TIMEOUT_SECONDS", 10)
+        )
+        # TLS verification towards Keycloak. The in-cluster URL is plain HTTP,
+        # where this changes nothing; set false only for a test Keycloak with a
+        # self-signed certificate.
+        self.settings["KEYCLOAK_VERIFY_TLS"] = (
+            os.getenv("KEYCLOAK_VERIFY_TLS", "true").lower() == "true"
+        )
         self.settings["KEYCLOAK_AUDIENCES"] = [
             aud.strip()
             for aud in os.getenv(
@@ -198,6 +210,14 @@ class Config:
         )
         self.settings["REDIS_HOST"] = os.getenv("REDIS_HOST", "redis")
         self.settings["REDIS_PORT"] = _env_port("REDIS_PORT", 6379)
+        # Redis is called from request paths (budgets, rate limits, caches);
+        # without these a blackholed Redis held each call for the OS timeout.
+        self.settings["REDIS_SOCKET_TIMEOUT"] = float(
+            os.getenv("REDIS_SOCKET_TIMEOUT", 1.0)
+        )
+        self.settings["REDIS_CONNECT_TIMEOUT"] = float(
+            os.getenv("REDIS_CONNECT_TIMEOUT", 1.0)
+        )
         self.settings["IMAGE_CACHE_REDIS_DB"] = int(
             os.getenv("IMAGE_CACHE_REDIS_DB", 3)
         )

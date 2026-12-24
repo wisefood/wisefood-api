@@ -196,23 +196,28 @@ def _check_permissions(user_roles: List[str], required: List[str], match: str) -
     )
 
 
-# ---------------- Introspection cache (short TTL) ----------------
-_INTROSPECT_CACHE: Dict[str, Tuple[float, bool]] = {}
-_INTROSPECT_TTL = 30  # seconds
-
-
+# ---------------- Introspection (shared, bounded cache) ----------------
 async def _introspect_active(token: str) -> None:
-    now = time.time()
-    hit = _INTROSPECT_CACHE.get(token)
-    if hit and (now - hit[0] < _INTROSPECT_TTL):
-        if hit[1]:
+    """Raise unless Keycloak says the token is active.
+
+    Shares the request-context middleware's cache (bounded LRU, keyed by the
+    token's hash, at most a minute): this used to keep its own unbounded dict
+    keyed by the raw token.
+    """
+    import tokencache
+
+    key = tokencache.digest(token)
+    hit, cached = tokencache.INTROSPECTION.get(key)
+    if hit:
+        status, _payload = cached
+        if status == tokencache.OK:
             return
         raise AuthenticationError(detail="Token inactive")
-    # Perform your server-side check (raises if inactive)
-    # If kutils is sync, run it in a thread:
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, kutils.introspect_token, token)
-    _INTROSPECT_CACHE[token] = (now, True)
+    payload = await loop.run_in_executor(None, kutils.introspect_token, token)
+    tokencache.INTROSPECTION.put(
+        key, (tokencache.OK, payload), tokencache.ttl_for(payload, 30)
+    )
 
 
 # ---------------- Unified dependency ----------------
