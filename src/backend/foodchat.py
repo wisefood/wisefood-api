@@ -28,6 +28,16 @@ from main import config
 logger = logging.getLogger(__name__)
 
 
+def _seg(value: Any) -> str:
+    """One path segment for an upstream URL, percent-encoded.
+
+    Every id a caller supplies goes through this before it is put into a
+    path (GW-5): unquoted, `abc?include_disabled=true` became a query string
+    on the upstream call and `..` walked up the upstream's routes.
+    """
+    return quote(str(value), safe="")
+
+
 class FoodChat:
     """Singleton HTTP client for accessing the FoodChat API with connection pooling."""
 
@@ -391,7 +401,7 @@ class FoodChat:
     async def get_session(cls, session_id: str, member_id: str):
         """Get session state and metadata."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}",
+            f"/foodchat/sessions/{_seg(session_id)}",
             params=cls._member_params(member_id),
         )
 
@@ -399,7 +409,7 @@ class FoodChat:
     async def delete_session(cls, session_id: str, member_id: str):
         """Delete a session."""
         return await cls.delete(
-            f"/foodchat/sessions/{session_id}",
+            f"/foodchat/sessions/{_seg(session_id)}",
             params=cls._member_params(member_id),
         )
 
@@ -407,7 +417,7 @@ class FoodChat:
     async def rename_session(cls, session_id: str, member_id: str, title: str):
         """Give a session a member-facing name."""
         return await cls.patch(
-            f"/foodchat/sessions/{session_id}",
+            f"/foodchat/sessions/{_seg(session_id)}",
             json={"member_id": member_id, "title": title},
         )
 
@@ -425,20 +435,20 @@ class FoodChat:
         if title is not None:
             payload["title"] = title
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/meal-plans/{plan_id}/save",
+            f"/foodchat/sessions/{_seg(session_id)}/meal-plans/{_seg(plan_id)}/save",
             json=payload,
         )
 
     @classmethod
     async def get_member_saved_plans(cls, member_id: str):
         """Every plan the member saved, across all their sessions."""
-        return await cls.get(f"/foodchat/members/{member_id}/saved-plans")
+        return await cls.get(f"/foodchat/members/{_seg(member_id)}/saved-plans")
 
     @classmethod
     async def get_meal_plans(cls, session_id: str, member_id: str):
         """Get all daily meal plan versions in a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/meal-plans",
+            f"/foodchat/sessions/{_seg(session_id)}/meal-plans",
             params=cls._member_params(member_id),
         )
 
@@ -446,7 +456,7 @@ class FoodChat:
     async def get_current_meal_plan(cls, session_id: str, member_id: str):
         """Get the latest daily meal plan for a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/meal-plans/current",
+            f"/foodchat/sessions/{_seg(session_id)}/meal-plans/current",
             params=cls._member_params(member_id),
         )
 
@@ -454,7 +464,7 @@ class FoodChat:
     async def get_meal_plan_history(cls, session_id: str, member_id: str):
         """Get the daily meal plan version history for a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/meal-plans/history",
+            f"/foodchat/sessions/{_seg(session_id)}/meal-plans/history",
             params=cls._member_params(member_id),
         )
 
@@ -462,7 +472,7 @@ class FoodChat:
     async def get_weekly_meal_plans(cls, session_id: str, member_id: str):
         """Get all weekly meal plan versions in a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/weekly-meal-plans",
+            f"/foodchat/sessions/{_seg(session_id)}/weekly-meal-plans",
             params=cls._member_params(member_id),
         )
 
@@ -470,7 +480,7 @@ class FoodChat:
     async def get_current_weekly_meal_plan(cls, session_id: str, member_id: str):
         """Get the latest weekly meal plan for a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/weekly-meal-plans/current",
+            f"/foodchat/sessions/{_seg(session_id)}/weekly-meal-plans/current",
             params=cls._member_params(member_id),
         )
 
@@ -478,25 +488,25 @@ class FoodChat:
     async def get_weekly_meal_plan_history(cls, session_id: str, member_id: str):
         """Get the weekly meal plan version history for a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/weekly-meal-plans/history",
+            f"/foodchat/sessions/{_seg(session_id)}/weekly-meal-plans/history",
             params=cls._member_params(member_id),
         )
 
     @classmethod
     async def get_member_sessions(cls, member_id: str):
         """Get all sessions for a specific member."""
-        return await cls.get(f"/foodchat/members/{member_id}/sessions")
+        return await cls.get(f"/foodchat/members/{_seg(member_id)}/sessions")
 
     @classmethod
     async def get_member_current_plans(cls, member_id: str):
         """Latest saved plan canvases for a member (dashboard widget)."""
-        return await cls.get(f"/foodchat/members/{member_id}/current-plans")
+        return await cls.get(f"/foodchat/members/{_seg(member_id)}/current-plans")
 
     @classmethod
     async def chat(cls, session_id: str, member_id: str, content: str):
         """Send a message through the unified FoodChat endpoint."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/chat",
+            f"/foodchat/sessions/{_seg(session_id)}/chat",
             json=cls._chat_payload(content, member_id),
             timeout=cls._extra_long_timeout(),
         )
@@ -512,7 +522,7 @@ class FoodChat:
     ):
         """Complete a hand-started plan — generates like a chat turn."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/compose",
+            f"/foodchat/sessions/{_seg(session_id)}/compose",
             json={
                 "member_id": member_id, "picks": picks,
                 "plan_type": plan_type, "message": message,
@@ -530,7 +540,7 @@ class FoodChat:
     ):
         """Apply plan-parameter card values — generates like a chat turn."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/plan-parameters",
+            f"/foodchat/sessions/{_seg(session_id)}/plan-parameters",
             json={
                 "member_id": member_id, "values": values,
                 "plan_type": plan_type,
@@ -548,7 +558,7 @@ class FoodChat:
     ):
         """Get cursor-based conversation history for a session."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/conversation",
+            f"/foodchat/sessions/{_seg(session_id)}/conversation",
             params=cls._conversation_params(
                 member_id=member_id,
                 before_id=before_id,
@@ -567,7 +577,7 @@ class FoodChat:
     ):
         """Submit feedback for an assistant message."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/messages/{message_id}/feedback",
+            f"/foodchat/sessions/{_seg(session_id)}/messages/{_seg(message_id)}/feedback",
             json=cls._feedback_payload(
                 member_id=member_id,
                 rating=rating,
@@ -585,7 +595,7 @@ class FoodChat:
     ):
         """Accept or decline a memory suggestion for a session."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/memory",
+            f"/foodchat/sessions/{_seg(session_id)}/memory",
             json={
                 "member_id": member_id,
                 "decision": decision,
@@ -602,7 +612,7 @@ class FoodChat:
     ):
         """Update the diners (cooking_for) of a session."""
         return await cls.put(
-            f"/foodchat/sessions/{session_id}/diners",
+            f"/foodchat/sessions/{_seg(session_id)}/diners",
             json={
                 "member_id": member_id,
                 "cooking_for": cooking_for,
@@ -617,7 +627,7 @@ class FoodChat:
     async def get_planning_state(cls, session_id: str, member_id: str):
         """What is standing for this session: pantry, facets, stated diet."""
         return await cls.get(
-            f"/foodchat/sessions/{session_id}/planning-state",
+            f"/foodchat/sessions/{_seg(session_id)}/planning-state",
             params=cls._member_params(member_id),
         )
 
@@ -625,7 +635,7 @@ class FoodChat:
     async def set_pantry(cls, session_id: str, member_id: str, items: List[str]):
         """Replace the pantry with exactly these items (the panel's save)."""
         return await cls.put(
-            f"/foodchat/sessions/{session_id}/pantry",
+            f"/foodchat/sessions/{_seg(session_id)}/pantry",
             json={"member_id": member_id, "items": items},
         )
 
@@ -633,7 +643,7 @@ class FoodChat:
     async def add_pantry_items(cls, session_id: str, member_id: str, items: List[str]):
         """Add items, leaving the rest of the pantry alone."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/pantry",
+            f"/foodchat/sessions/{_seg(session_id)}/pantry",
             json={"member_id": member_id, "items": items},
         )
 
@@ -641,7 +651,7 @@ class FoodChat:
     async def remove_pantry_item(cls, session_id: str, member_id: str, item: str):
         """Tick one item off."""
         return await cls.delete(
-            f"/foodchat/sessions/{session_id}/pantry/{quote(item, safe='')}",
+            f"/foodchat/sessions/{_seg(session_id)}/pantry/{quote(item, safe='')}",
             params=cls._member_params(member_id),
         )
 
@@ -649,7 +659,7 @@ class FoodChat:
     async def add_facets(cls, session_id: str, member_id: str, values: List[str]):
         """Ask for a taste the assistant did not infer."""
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/facets",
+            f"/foodchat/sessions/{_seg(session_id)}/facets",
             json={"member_id": member_id, "values": values},
         )
 
@@ -657,7 +667,7 @@ class FoodChat:
     async def remove_facet(cls, session_id: str, member_id: str, value: str):
         """Take back one inferred facet — the removable chip on the plan."""
         return await cls.delete(
-            f"/foodchat/sessions/{session_id}/facets/{quote(value, safe='')}",
+            f"/foodchat/sessions/{_seg(session_id)}/facets/{quote(value, safe='')}",
             params=cls._member_params(member_id),
         )
 
@@ -669,7 +679,7 @@ class FoodChat:
         if plan_type is not None:
             payload["plan_type"] = plan_type
         return await cls.post(
-            f"/foodchat/sessions/{session_id}/replan",
+            f"/foodchat/sessions/{_seg(session_id)}/replan",
             json=payload,
             timeout=cls._extra_long_timeout(),
         )
@@ -695,7 +705,7 @@ class FoodChat:
         """Run one tool by name. Some regenerate part of a plan, so this gets
         the extended timeout rather than the default."""
         return await cls.post(
-            f"/foodchat/tools/{tool_name}",
+            f"/foodchat/tools/{_seg(tool_name)}",
             json={"member_id": member_id, "arguments": arguments},
             timeout=cls._extra_long_timeout(),
         )

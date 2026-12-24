@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 import httpx
 import context
 from contextvars import ContextVar
@@ -7,6 +9,16 @@ from exceptions import APIException
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _seg(value: Any) -> str:
+    """One path segment for an upstream URL, percent-encoded.
+
+    Every id a caller supplies goes through this before it is put into a
+    path (GW-5): unquoted, `abc?include_disabled=true` became a query string
+    on the upstream call and `..` walked up the upstream's routes.
+    """
+    return quote(str(value), safe="")
 
 # The verified token payload for the in-flight request.
 #
@@ -189,7 +201,7 @@ class RecipeWrangler:
 
     @classmethod
     async def source_import_run(cls, run_id: str):
-        return await cls.get(f"/api/v1/ingest/source/runs/{run_id}")
+        return await cls.get(f"/api/v1/ingest/source/runs/{_seg(run_id)}")
 
     @classmethod
     async def ingest_sources(cls):
@@ -217,7 +229,7 @@ class RecipeWrangler:
         if include_disabled:
             params["include_disabled"] = True
         return await cls.get(
-            f"/api/v1/recipes/{recipe_id}",
+            f"/api/v1/recipes/{_seg(recipe_id)}",
             params=params or None,
         )
 
@@ -439,7 +451,7 @@ class RecipeWrangler:
     @classmethod
     async def catalog_get_recipe(cls, recipe_id: str):
         """Fetch one recipe document from the catalog index."""
-        return await cls.get(f"/api/v2/recipes/{recipe_id}")
+        return await cls.get(f"/api/v2/recipes/{_seg(recipe_id)}")
 
     @classmethod
     async def create_recipe(cls, payload: Dict[str, Any]):
@@ -449,20 +461,20 @@ class RecipeWrangler:
     @classmethod
     async def update_recipe(cls, recipe_id: str, payload: Dict[str, Any]):
         """Patch mutable recipe fields on an existing recipe."""
-        return await cls.patch(f"/api/v1/recipes/{recipe_id}", json=payload)
+        return await cls.patch(f"/api/v1/recipes/{_seg(recipe_id)}", json=payload)
 
     @classmethod
     async def disable_recipe(cls, recipe_id: str, reason: Optional[str] = None):
         """Disable (soft-delete) a single recipe."""
         return await cls.post(
-            f"/api/v1/recipes/{recipe_id}/disable",
+            f"/api/v1/recipes/{_seg(recipe_id)}/disable",
             json={"reason": reason},
         )
 
     @classmethod
     async def enable_recipe(cls, recipe_id: str):
         """Re-enable a previously disabled recipe."""
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/enable", json={})
+        return await cls.post(f"/api/v1/recipes/{_seg(recipe_id)}/enable", json={})
 
     @classmethod
     async def bulk_disable_recipes(cls, recipe_ids: list[str], reason: Optional[str] = None):
@@ -501,7 +513,7 @@ class RecipeWrangler:
             "ingredient": ingredient,
             "region": region,
         }
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/substitute", json=payload)
+        return await cls.post(f"/api/v1/recipes/{_seg(recipe_id)}/substitute", json=payload)
 
     @classmethod
     async def adapt_suggestions(
@@ -522,7 +534,7 @@ class RecipeWrangler:
             "goal_nutrients": goal_nutrients or [],
         }
         return await cls.post(
-            f"/api/v1/recipes/{recipe_id}/adapt/suggestions",
+            f"/api/v1/recipes/{_seg(recipe_id)}/adapt/suggestions",
             json=payload,
             timeout=120.0,  # candidate search + optional LLM judge can be slow
         )
@@ -546,7 +558,7 @@ class RecipeWrangler:
             },
         }
         return await cls.post(
-            f"/api/v1/recipes/{recipe_id}/adapt/simulate",
+            f"/api/v1/recipes/{_seg(recipe_id)}/adapt/simulate",
             json=payload,
             timeout=120.0,
         )
@@ -577,7 +589,7 @@ class RecipeWrangler:
         if time and time != "any":
             params["time"] = time
         return await cls.get(
-            f"/api/v1/recipes/{recipe_id}/adaptations",
+            f"/api/v1/recipes/{_seg(recipe_id)}/adaptations",
             params=params,
             timeout=120.0,  # a live nutrition run takes 18-60 s
         )
@@ -591,7 +603,7 @@ class RecipeWrangler:
     async def simulation_options(cls, recipe_id: str, region: str):
         """/simulate start: the recipe's lines with flags and the baseline numbers."""
         # the first call after a backend restart loads the food data (30-60 s on a cold cache)
-        return await cls.get(f"/api/v1/recipes/{recipe_id}/simulate", params={"region": region}, timeout=180.0)
+        return await cls.get(f"/api/v1/recipes/{_seg(recipe_id)}/simulate", params={"region": region}, timeout=180.0)
 
     @classmethod
     async def simulation_foods(
@@ -612,16 +624,16 @@ class RecipeWrangler:
             params["allergens"] = list(allergens)
         if diet:
             params["diet"] = diet
-        return await cls.get(f"/api/v1/recipes/{recipe_id}/simulate/foods", params=params, timeout=180.0)
+        return await cls.get(f"/api/v1/recipes/{_seg(recipe_id)}/simulate/foods", params=params, timeout=180.0)
 
     @classmethod
     async def simulate(cls, recipe_id: str, payload: Dict[str, Any]):
         """Before and after a member's own edits, with cost verdict and allergen or diet warnings."""
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/simulate", json=payload, timeout=120.0)
+        return await cls.post(f"/api/v1/recipes/{_seg(recipe_id)}/simulate", json=payload, timeout=120.0)
 
     @classmethod
     async def simulated_recipe(cls, recipe_id: str, payload: Dict[str, Any]):
         """The recipe card after a member's edits; the steps may be rewritten by a hosted model."""
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/simulate/recipe", json=payload, timeout=120.0)
+        return await cls.post(f"/api/v1/recipes/{_seg(recipe_id)}/simulate/recipe", json=payload, timeout=120.0)
 
 RECIPEWRANGLER = RecipeWrangler.get_client()

@@ -379,11 +379,17 @@ async def lifespan(app: FastAPI):
     logger.info("DB connections closed")
 
 # create FastAPI app
+from fastapi import Depends
+from pathguard import safe_path_params
+
 api = FastAPI(
     title="WiseFood API",
     version="0.0.1",
     root_path=config.settings["CONTEXT_PATH"],
     lifespan=lifespan,
+    # Every route: an id containing `?`, `#`, `..`, a stray `/` or a control
+    # character is refused before it can reshape an upstream URL (GW-5).
+    dependencies=[Depends(safe_path_params)],
 )
 
 # Refuse oversized bodies before anything reads them. Added first, so it sits

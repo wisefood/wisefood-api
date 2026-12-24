@@ -13,6 +13,16 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _seg(value: Any) -> str:
+    """One path segment for an upstream URL, percent-encoded.
+
+    Every id a caller supplies goes through this before it is put into a
+    path (GW-5): unquoted, `abc?include_disabled=true` became a query string
+    on the upstream call and `..` walked up the upstream's routes.
+    """
+    return quote(str(value), safe="")
+
+
 #: The header the Source Integrator's caller token travels in.
 #:
 #: Only the integrator sends it, and only because its agent reads and writes
@@ -122,12 +132,12 @@ class FoodScholar:
 
     @classmethod
     async def get_user_sessions(cls, user_id: str):
-        return await cls.get(f"/api/v1/sessions/users/{user_id}")
+        return await cls.get(f"/api/v1/sessions/users/{_seg(user_id)}")
 
     @classmethod
     async def get_session_history(cls, user_id: str, session_id: str):
         return await cls.get(
-            f"/api/v1/sessions/{session_id}/history",
+            f"/api/v1/sessions/{_seg(session_id)}/history",
             params={"user_id": user_id},
         )
 
@@ -290,7 +300,7 @@ class FoodScholar:
     @classmethod
     async def enqueue_article_enrichment(cls, urn: str, payload: dict):
         """Queue selective enrichment for a single catalog article."""
-        return await cls.post(f"/api/v1/enrich/articles/{urn}", json=payload)
+        return await cls.post(f"/api/v1/enrich/articles/{_seg(urn)}", json=payload)
 
     @classmethod
     async def enqueue_articles_enrichment(cls, payload: dict):
@@ -299,7 +309,7 @@ class FoodScholar:
 
     @classmethod
     async def get_article_enrichment_status(cls, urn: str):
-        return await cls.get(f"/api/v1/enrich/articles/{urn}")
+        return await cls.get(f"/api/v1/enrich/articles/{_seg(urn)}")
 
     @classmethod
     async def get_article_enrichment_statuses(cls, urns: list[str]):
@@ -308,7 +318,7 @@ class FoodScholar:
 
     @classmethod
     async def reset_article_enrichment(cls, urn: str):
-        return await cls.delete(f"/api/v1/enrich/articles/{urn}")
+        return await cls.delete(f"/api/v1/enrich/articles/{_seg(urn)}")
 
     @classmethod
     async def get_enrichment_overview(cls):
@@ -334,13 +344,13 @@ class FoodScholar:
 
     @classmethod
     async def integrator_history(cls, session_id: str, user_sub: str):
-        return await cls.get(f"/api/v1/integrator/sessions/{session_id}/history",
+        return await cls.get(f"/api/v1/integrator/sessions/{_seg(session_id)}/history",
                              params={"user_sub": user_sub})
 
     @classmethod
     async def integrator_chat(cls, session_id: str, payload: dict,
                               delegated_token: Optional[str] = None):
-        return await cls.post(f"/api/v1/integrator/sessions/{session_id}/chat",
+        return await cls.post(f"/api/v1/integrator/sessions/{_seg(session_id)}/chat",
                               headers=_delegated(delegated_token),
                               json=payload)
 
@@ -350,7 +360,7 @@ class FoodScholar:
 
     @classmethod
     async def integrator_get_proposal(cls, proposal_id: str):
-        return await cls.get(f"/api/v1/integrator/proposals/{proposal_id}")
+        return await cls.get(f"/api/v1/integrator/proposals/{_seg(proposal_id)}")
 
     @classmethod
     async def integrator_create_proposal(cls, payload: dict):
@@ -359,12 +369,12 @@ class FoodScholar:
     @classmethod
     async def integrator_approve(cls, proposal_id: str, payload: dict):
         return await cls.post(
-            f"/api/v1/integrator/proposals/{proposal_id}/approve", json=payload)
+            f"/api/v1/integrator/proposals/{_seg(proposal_id)}/approve", json=payload)
 
     @classmethod
     async def integrator_reject(cls, proposal_id: str, payload: dict):
         return await cls.post(
-            f"/api/v1/integrator/proposals/{proposal_id}/reject", json=payload)
+            f"/api/v1/integrator/proposals/{_seg(proposal_id)}/reject", json=payload)
 
     @classmethod
     async def integrator_rerank(cls, payload: dict):
@@ -382,7 +392,7 @@ class FoodScholar:
     async def integrator_integrate(cls, proposal_id: str, payload: dict,
                                    delegated_token: Optional[str] = None):
         return await cls.post(
-            f"/api/v1/integrator/proposals/{proposal_id}/integrate", json=payload,
+            f"/api/v1/integrator/proposals/{_seg(proposal_id)}/integrate", json=payload,
             headers=_delegated(delegated_token))
 
     @classmethod
@@ -400,7 +410,7 @@ class FoodScholar:
         headers = {**cls._headers(), **(_delegated(delegated_token) or {})}
         async with client.stream(
             "POST",
-            f"/api/v1/integrator/sessions/{session_id}/chat/stream",
+            f"/api/v1/integrator/sessions/{_seg(session_id)}/chat/stream",
             json=payload,
             timeout=timeout,
             headers=headers,
@@ -411,7 +421,7 @@ class FoodScholar:
 
     @classmethod
     async def integrator_run(cls, run_id: str):
-        return await cls.get(f"/api/v1/integrator/runs/{run_id}")
+        return await cls.get(f"/api/v1/integrator/runs/{_seg(run_id)}")
 
     @classmethod
     async def integrator_runs(cls, params: dict):
@@ -427,7 +437,7 @@ class FoodScholar:
 
     @classmethod
     async def get_enrichment_batch(cls, batch_id: str):
-        return await cls.get(f"/api/v1/enrich/batches/{batch_id}")
+        return await cls.get(f"/api/v1/enrich/batches/{_seg(batch_id)}")
 
     @classmethod
     async def get_enrichment_worker_status(cls):
@@ -443,7 +453,7 @@ class FoodScholar:
 
     @classmethod
     async def get_guideline_storage(cls, artifact_uuid: str):
-        return await cls.get(f"/api/v1/guidelines/storage/{artifact_uuid}")
+        return await cls.get(f"/api/v1/guidelines/storage/{_seg(artifact_uuid)}")
 
     @classmethod
     async def enqueue_guideline_extraction(cls, artifact_uuid: str, payload: dict | None = None):
@@ -451,7 +461,7 @@ class FoodScholar:
         # empty body means the run has no idea which guide it is reading, and
         # every rule it extracts loses its population context.
         return await cls.post(
-            f"/api/v1/guidelines/extract/{artifact_uuid}", json=payload or {}
+            f"/api/v1/guidelines/extract/{_seg(artifact_uuid)}", json=payload or {}
         )
 
     @classmethod
@@ -460,11 +470,11 @@ class FoodScholar:
 
     @classmethod
     async def get_guideline_extraction_status(cls, artifact_uuid: str):
-        return await cls.get(f"/api/v1/guidelines/extract/{artifact_uuid}")
+        return await cls.get(f"/api/v1/guidelines/extract/{_seg(artifact_uuid)}")
 
     @classmethod
     async def import_guidelines(cls, artifact_uuid: str, payload: dict):
-        return await cls.post(f"/api/v1/guidelines/import/{artifact_uuid}", json=payload)
+        return await cls.post(f"/api/v1/guidelines/import/{_seg(artifact_uuid)}", json=payload)
 
     # ------------------------------------------------------------------ #
     # Guide Excel export (console)
@@ -534,7 +544,7 @@ class FoodScholar:
     ):
         """Write extraction page summaries onto a guide's existing rules."""
         return await cls.post(
-            f"/api/v1/guidelines/corpus/page-summaries/backfill/{guide_urn}",
+            f"/api/v1/guidelines/corpus/page-summaries/backfill/{_seg(guide_urn)}",
             params={"dry_run": dry_run},
         )
 
@@ -547,7 +557,7 @@ class FoodScholar:
         dry_run: bool = True,
     ):
         return await cls.post(
-            f"/api/v1/guidelines/corpus/activate/{guide_urn}",
+            f"/api/v1/guidelines/corpus/activate/{_seg(guide_urn)}",
             params={"require_verified": require_verified, "dry_run": dry_run},
         )
 
