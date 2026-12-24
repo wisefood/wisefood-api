@@ -74,7 +74,12 @@ def raise_keycloak_error(func):
                     detail="Invalid user credentials",
                 ) from e
             else:
-                raise InternalException(detail=detail_message) from e
+                # Keycloak's own text for a server or connection failure names
+                # internals (URLs, realms, stack fragments). It is in the log
+                # line above; the caller gets a plain sentence (GW-14).
+                raise InternalException(
+                    detail="The sign-in service could not complete the request."
+                ) from e
 
     return wrapper
 

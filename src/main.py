@@ -14,11 +14,21 @@ from bodylimit import BodySizeLimitMiddleware
 
 
 logger = logging.getLogger(__name__)
-origins = [
-    "https://wisefood.gr",
-    "http://localhost:3000",
-    "https://dev.wisefood.gr"
-]
+
+
+def _cors_origins() -> list:
+    """Browser origins allowed to call the API with credentials.
+
+    CORS_ORIGINS, comma-separated. The default no longer includes
+    http://localhost:3000 (GW-14): with credentials allowed, any page served
+    from a developer's localhost could call production as the signed-in user.
+    A development deployment sets CORS_ORIGINS to include it.
+    """
+    raw = os.getenv("CORS_ORIGINS", "https://wisefood.gr,https://dev.wisefood.gr")
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+origins = _cors_origins()
 
 # Configuration context
 def _env_port(name: str, default: int) -> int:
@@ -59,6 +69,12 @@ class Config:
         self.settings["HOST"] = os.getenv("HOST", "127.0.0.1")
         self.settings["PORT"] = _env_port("PORT", 8000)
         self.settings["DEBUG"] = os.getenv("DEBUG", "true").lower() == "true"
+        # Interactive docs and the OpenAPI schema (/docs, /redoc,
+        # /openapi.json). Off unless asked for: in production they hand an
+        # attacker the full map of every admin and internal route (GW-14).
+        self.settings["API_DOCS_ENABLED"] = (
+            os.getenv("API_DOCS_ENABLED", "false").lower() == "true"
+        )
         self.settings["CONTEXT_PATH"] = os.getenv("CONTEXT_PATH", "")
         self.settings["APP_EXT_DOMAIN"] = os.getenv("APP_EXT_DOMAIN", "http://wisefood.gr")
         self.settings["ELASTIC_HOST"] = os.getenv(
@@ -388,11 +404,15 @@ async def lifespan(app: FastAPI):
 from fastapi import Depends
 from pathguard import safe_path_params
 
+_docs = config.settings["API_DOCS_ENABLED"]
 api = FastAPI(
     title="WiseFood API",
     version="0.0.1",
     root_path=config.settings["CONTEXT_PATH"],
     lifespan=lifespan,
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
     # Every route: an id containing `?`, `#`, `..`, a stray `/` or a control
     # character is refused before it can reshape an upstream URL (GW-5).
     dependencies=[Depends(safe_path_params)],

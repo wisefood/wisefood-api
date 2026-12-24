@@ -76,8 +76,17 @@ class APIEnvelope(BaseModel):
     success: bool = True
     result: Any
 
+def _help(request: Request) -> str:
+    """The request's path, for the envelope's `help` field.
+
+    It was the full URL, which echoed the Host header, the scheme the proxy
+    saw and every query parameter back to the caller (GW-14).
+    """
+    return request.url.path
+
+
 def _ok(result: Any, request: Request) -> APIEnvelope:
-    return APIEnvelope(help=str(request.url), result=result)
+    return APIEnvelope(help=_help(request), result=result)
 
 # ---------- Helpers ----------
 T = TypeVar("T")
@@ -303,7 +312,7 @@ def _to_simple_response(request: Request, exc: APIException):
             "detail": detail,
             "code": code,
         },
-        "help": str(request.url),
+        "help": _help(request),
     }
     from fastapi.responses import JSONResponse
     return JSONResponse(

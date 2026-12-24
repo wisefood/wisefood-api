@@ -34,14 +34,19 @@ async def info(request: Request):
     return {
         "service": "WiseFood Core API",
         "version": "0.0.1",
-        "docs": "/docs",
+        "docs": "/docs" if config.settings.get("API_DOCS_ENABLED") else None,
         "keycloak": config.settings["KEYCLOAK_EXT_URL"],
         "minio": config.settings["MINIO_EXT_URL_CONSOLE"],
         "maintenance": bool(values.get("platform.maintenance_mode", False)),
     }
 
 
-@router.get("/endpoints")
+@router.get(
+    "/endpoints",
+    # The full route map, admin and internal routes included: not for
+    # anonymous callers (GW-14).
+    dependencies=[Depends(auth("admin"))],
+)
 @render()
 def endpoints(request: Request):
     from main import api

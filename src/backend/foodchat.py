@@ -141,16 +141,23 @@ class FoodChat:
                 retry_after=retry_after_seconds,
                 extra=extra,
             )
+        # A 5xx body is FoodChat's internals, not something for a browser; it
+        # goes to the log and the caller gets a plain sentence (GW-14).
+        if response.status_code >= 500:
+            logger.warning(
+                "foodchat.upstream_error",
+                extra={"status": response.status_code, "detail": str(detail)[:500]},
+            )
         if response.status_code == 503:
             return ServiceUnavailableError(
-                detail=detail,
+                detail="FoodChat is unavailable right now. Please try again shortly.",
                 retry_after=retry_after_seconds,
                 extra=extra,
             )
         if response.status_code == 504:
-            return GatewayTimeoutError(detail=detail, extra=extra)
+            return GatewayTimeoutError(detail="FoodChat did not answer in time.", extra=extra)
         if response.status_code >= 500:
-            return BadGatewayError(detail=detail, extra=extra)
+            return BadGatewayError(detail="FoodChat could not complete the request.", extra=extra)
         return APIException(
             status_code=response.status_code,
             detail=detail,
