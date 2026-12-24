@@ -101,6 +101,12 @@ DEFAULTS: Dict[str, Any] = {
     # RecipeWrangler and the gateway's own Langfuse proxy.
     "tracing.enabled": True,
     "tracing.langfuse": True,
+    # --- Accountability ------------------------------------------------
+    # The trail of privileged reads (`analytics.audit`). Only an admin can
+    # change it, the change is written to the trail before it takes effect,
+    # and the most sensitive reads (a conversation's words, an export) are
+    # recorded whatever it says.
+    "audit.privileged_access": True,
     # --- Pricing ------------------------------------------------------
     # Model name -> [USD per 1M input tokens, USD per 1M output tokens].
     # Providers change their rates without warning and the built-in table in

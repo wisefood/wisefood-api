@@ -310,6 +310,8 @@ async def api_set_my_analytics_consent(
         ip_address=client_ip(request),
     )
     CONSENT.invalidate(user_id)
+    if not body.enabled:
+        await _withdraw_analytics(user_id)
 
     return AnalyticsConsentStatus(
         enabled=body.enabled,
@@ -352,16 +354,21 @@ async def api_get_my_consents(request: Request):
 )
 @render()
 async def api_accept_my_consents(request: Request, body: ConsentAcceptance):
-    """One click, one transaction, one row per purpose in the ledger.
+    """The terms, plus whichever optional purposes the person ticked.
 
-    A guest accepts the service and analytics only; the banner they are shown
-    says so.
+    One transaction, one row per item in the ledger. Analytics and research are
+    not conditions of the service, so they are recorded only when named in
+    `purposes` — accepting the terms alone (which is all an older client
+    sends) records the terms alone. A guest cannot give research consent.
     """
     import consents
     from analytics import CONSENT, consent_mode
 
     user_id = kutils.current_user(request)["sub"]
-    purposes = [p for p in consents.PURPOSES if p != "research" or not _is_guest_request(request)]
+    purposes = [
+        p for p in dict.fromkeys(body.purposes)
+        if p in consents.PURPOSES and (p != "research" or not _is_guest_request(request))
+    ]
     await consents.accept_all(
         user_id, body.version, ip_address=client_ip(request), purposes=purposes
     )
@@ -401,10 +408,30 @@ async def api_set_my_consent_purpose(
     )
     if purpose == "analytics":
         CONSENT.invalidate(user_id)
+        if not body.enabled:
+            await _withdraw_analytics(user_id)
     result = await consents.status(user_id, analytics_silence=consent_mode() == "opt_out")
     result["purposes"]["analytics"]["mode"] = consent_mode()
     result["purposes"]["research"]["available"] = not _is_guest_request(request)
     return result
+
+
+async def _withdraw_analytics(user_id: str) -> None:
+    """Make what was recorded under this person's consent unattributable.
+
+    Consent was the only basis for keeping their activity linked to them, so
+    withdrawing it does what erasure does to their activity rows: identity,
+    session references, request ids, the address and the text they typed go.
+    New activity is already recorded without them (the consent cache was just
+    dropped). Never fails the request: the answer is recorded either way, and a
+    failure here is logged for an operator to re-run.
+    """
+    try:
+        from erasure import anonymise_analytics
+
+        await anonymise_analytics(user_id)
+    except Exception:
+        logger.warning("Analytics withdrawal for %s not fully applied", user_id, exc_info=True)
 
 
 def _is_guest_request(request: Request) -> bool:

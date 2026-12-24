@@ -6,6 +6,8 @@ Pydantic schemas for API request/response validation (no forward refs)
 """
 
 import json as _json
+import os
+import re
 from datetime import date as DateType, datetime
 from enum import Enum
 from typing import Any, ClassVar, Dict, List, Literal, Optional
@@ -2091,8 +2093,6 @@ CLIENT_EVENT_TYPES = frozenset(
         "qa.stream_abandoned",
         "qa.citation_opened",
         "chat.message",
-        "chat.plan_generated",
-        "chat.plan_saved",
         "chat.tool_invoked",
         "library.save",
         "library.remove",
@@ -2125,6 +2125,16 @@ CLIENT_EVENT_TYPES = frozenset(
     }
 )
 
+#: Facts only a platform service can know, and only its signed channel may
+#: report. FoodChat posts "a plan was generated / saved" from its own side; a
+#: browser saying so was believed, so anyone holding a guest token could invent
+#: conversations, plans and saves that fed the conversations list, its exports
+#: and the evaluation figures. Still *accepted* in a browser batch — the
+#: deployed UI declared these types, and a batch is validated as a whole, so
+#: refusing one would lose the page views queued beside it — but the ingest
+#: endpoint drops them unrecorded.
+SERVER_OWNED_EVENT_TYPES = frozenset({"chat.plan_generated", "chat.plan_saved", "chat.turn"})
+
 #: Product surfaces an event may be attributed to.
 ANALYTICS_APPS = frozenset(
     {"foodchat", "foodscholar", "recipewrangler", "catalog", "console", "platform"}
@@ -2156,7 +2166,7 @@ class ActivityEventIn(BaseModel):
     @classmethod
     def _known_type(cls, value: str) -> str:
         cleaned = (value or "").strip()
-        if cleaned not in CLIENT_EVENT_TYPES:
+        if cleaned not in CLIENT_EVENT_TYPES and cleaned not in SERVER_OWNED_EVENT_TYPES:
             raise ValueError(f"Unknown event type '{cleaned}'")
         return cleaned
 
@@ -2229,6 +2239,88 @@ class ClientSessionIn(BaseModel):
             raise ValueError(f"Unknown app '{cleaned}'")
         return cleaned
 
+    @field_validator("session_id")
+    @classmethod
+    def _session_shape(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not valid_client_session_id(cleaned):
+            raise ValueError("session_id is not a session reference this platform issues")
+        return cleaned
+
+
+#: Ten-or-so characters a browser or the SDK minted. The UI's footer reference
+#: (`k3f9-2xa7-lm4q`, an alphabet without 0/1/i/l/o) and the SDK's twelve hex
+#: characters. Anything else is not a session this platform's clients start,
+#: and a free-form value is what let one caller aim writes at another's record.
+_CLIENT_SESSION_ID = re.compile(
+    r"^(?:[2-9a-hjkmnp-z]{4}(?:-[2-9a-hjkmnp-z]{4}){2}|[0-9a-f]{12})$"
+)
+
+
+def valid_client_session_id(value: Optional[str]) -> bool:
+    """Whether `value` has the shape of a session reference a client mints."""
+    return bool(value) and bool(_CLIENT_SESSION_ID.match(value))
+
+
+#: Characters a URL path may carry, minus quotes, angle brackets and the
+#: backslash. A pathname from `window.location` is already percent-encoded.
+_PAGE_PATH_CHARS = re.compile(r"^/[A-Za-z0-9\-._~%!$&()*+,;=:@/\[\]]*$")
+#: Dot segments, which would let a "same-origin path" climb out of the app.
+_DOT_SEGMENT = re.compile(r"(?:^|/)\.{1,2}(?:/|$)")
+#: Addresses that are themselves a credential. A share link's token is the only
+#: thing protecting it, and `page_path` is shown to every reviewer and loaded
+#: in the click map's backdrop, so the token is replaced by its pattern.
+_CAPABILITY_PATHS = (re.compile(r"^(?P<keep>.*?/shared/)[^/]+"),)
+
+
+def page_base_path() -> str:
+    """The path the UI is served under, e.g. `/app`.
+
+    Read on every call so a deployment (or a test) can change it without an
+    import-order dance. `/` means the UI owns the whole origin.
+    """
+    raw = (os.getenv("ANALYTICS_UI_BASE_PATH", "/app") or "/app").strip()
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    return raw.rstrip("/") or "/"
+
+
+def safe_page_path(value: Optional[str]) -> Optional[str]:
+    """A concrete page address that is safe to store and to load in a frame.
+
+    Only a same-origin path under the UI's base path: no scheme, no host, no
+    `//` (which a browser reads as another host), no dot segments, no control
+    characters, nothing outside a URL path's own alphabet. Capability segments
+    are replaced by their pattern. Returns None for anything else.
+
+    The console loads one of these as the page behind a click map. A
+    `javascript:` value there ran in an administrator's session.
+    """
+    if not value or not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > 255:
+        return None
+    if "//" in candidate or "\\" in candidate:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        return None
+    if not _PAGE_PATH_CHARS.match(candidate) or _DOT_SEGMENT.search(candidate):
+        return None
+    base = page_base_path()
+    if base != "/" and not (candidate == base or candidate.startswith(base + "/")):
+        return None
+    for pattern in _CAPABILITY_PATHS:
+        candidate = pattern.sub(lambda m: m.group("keep") + "[token]", candidate, count=1)
+    return candidate
+
+
+#: One breadcrumb, serialised. The browser sends `{t, type, data}` with short
+#: values; this leaves room for that many times over.
+MAX_BREADCRUMB_CHARS = 2048
+#: A whole trail. Twenty crumbs of a few hundred characters is the real shape.
+MAX_BREADCRUMBS_TOTAL_CHARS = 16_384
+
 
 class ClientErrorIn(BaseModel):
     """One thing that broke in a browser."""
@@ -2268,6 +2360,33 @@ class ClientErrorIn(BaseModel):
             raise ValueError("context must be JSON-serialisable") from exc
         if size > MAX_EVENT_PROPS_CHARS:
             raise ValueError(f"context too large ({size} chars)")
+        return value
+
+    @field_validator("breadcrumbs")
+    @classmethod
+    def _bounded_breadcrumbs(cls, value: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Each crumb and the trail as a whole, by serialised size.
+
+        The count was capped and the contents were not: a crumb's non-string
+        values were stored as sent, so one error batch could carry hundreds of
+        megabytes of nested lists into JSONB on the volume every service
+        shares. A real trail is twenty short `{t, type, data}` objects.
+        """
+        total = 0
+        for crumb in value:
+            try:
+                size = len(_json.dumps(crumb, default=str))
+            except Exception as exc:
+                raise ValueError("breadcrumbs must be JSON-serialisable") from exc
+            if size > MAX_BREADCRUMB_CHARS:
+                raise ValueError(
+                    f"a breadcrumb is too large ({size} chars, max {MAX_BREADCRUMB_CHARS})"
+                )
+            total += size
+        if total > MAX_BREADCRUMBS_TOTAL_CHARS:
+            raise ValueError(
+                f"breadcrumbs too large ({total} chars, max {MAX_BREADCRUMBS_TOTAL_CHARS})"
+            )
         return value
 
 
@@ -2348,6 +2467,8 @@ class InteractionIn(BaseModel):
     element_role: Optional[str] = Field(default=None, max_length=32)
     #: One concrete address for the pattern above, so the console has a real
     #: page to render behind the map. `/recipes/[id]` cannot be navigated to.
+    #: A same-origin path under the UI's base path, or the batch is refused:
+    #: see `safe_page_path`.
     page_path: Optional[str] = Field(default=None, max_length=255)
     #: Ten-thousandths of the page box, so a phone and a desktop can be drawn
     #: on the same picture.
@@ -2364,6 +2485,20 @@ class InteractionIn(BaseModel):
         cleaned = (value or "").strip().lower()
         if cleaned not in ANALYTICS_APPS:
             raise ValueError(f"Unknown app '{cleaned}'")
+        return cleaned
+
+
+    @field_validator("page_path")
+    @classmethod
+    def _same_origin_page(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = safe_page_path(value)
+        if cleaned is None:
+            raise ValueError(
+                "page_path must be a same-origin path under the application, "
+                "with no scheme, host or dot segments"
+            )
         return cleaned
 
 
@@ -2468,11 +2603,23 @@ class AnalyticsConsentStatus(BaseModel):
 
 
 class ConsentAcceptance(BaseModel):
-    """Accepting the terms, which covers every purpose they name at once."""
+    """Accepting the terms, and separately whichever optional purposes the
+    person ticked.
+
+    Analytics and research are not conditions of the service, so accepting the
+    terms no longer records them. `purposes` names the ones the person chose;
+    absent or empty records the terms alone — which is also what an older
+    client that sends only `version` now gets.
+    """
 
     version: str = Field(
         min_length=1, max_length=16,
         description="Version of the terms text the user was shown",
+    )
+    purposes: List[Literal["analytics", "research"]] = Field(
+        default_factory=list,
+        max_length=2,
+        description="Optional purposes the person chose, each its own tick box",
     )
 
 

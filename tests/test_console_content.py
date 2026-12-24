@@ -277,11 +277,19 @@ class TestConversationsAreAList:
         return next(r for r in analytics.router.routes if r.path.endswith(suffix))
 
     def test_only_reviewers_may_list_or_export(self):
-        for suffix in ("/foodchat/conversations", "/foodchat/conversations.csv",
-                       "/foodchat/conversations.jsonl"):
+        # The list and its spreadsheet carry how conversations went, never
+        # what was said: reviewers.
+        for suffix in ("/foodchat/conversations", "/foodchat/conversations.csv"):
             dependency = self._route(suffix).dependencies[0].dependency
             required = inspect.getclosurevars(dependency).nonlocals.get("required")
             assert sorted(required) == ["admin", "expert"], suffix
+
+    def test_only_admins_may_export_what_was_said(self):
+        """The words, in bulk, leaving the platform: administrators only, like
+        the raw Langfuse traces that carry the same content."""
+        dependency = self._route("/foodchat/conversations.jsonl").dependencies[0].dependency
+        required = inspect.getclosurevars(dependency).nonlocals.get("required")
+        assert sorted(required) == ["admin"]
 
     def test_every_way_of_reading_them_is_recorded(self):
         from routers import analytics

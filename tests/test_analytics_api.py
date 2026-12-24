@@ -187,6 +187,9 @@ class TestSettingsSurface:
             # The inactivity reminders, for the same reasons; one object
             # validated by notifications.config.
             "notifications.inactivity",
+            # The access trail's own switch: admin-only, and changing it is
+            # recorded in the trail before it takes effect.
+            "audit.privileged_access",
         }
         assert set(DEFAULTS) == expected
 

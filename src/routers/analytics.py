@@ -30,13 +30,20 @@ from fastapi.responses import StreamingResponse
 
 import context
 import kutils
-from analytics import APPS, DEFAULTS, RECORDER, SETTINGS
+from analytics import APPS, DEFAULTS, RECORDER, SETTINGS, audit
+from analytics.ingest_guard import (
+    REPLAYS,
+    BoundedBodyRoute,
+    internal_type_allowed,
+    warn_if_short_secret,
+)
 from analytics.settings import CONSENT
 from auth import auth
 from budget import guest_budget
 from exceptions import (
     APIException,
     AuthenticationError,
+    AuthorizationError,
     DataError,
     RateLimitError,
 )
@@ -54,11 +61,16 @@ from schemas import (
     ActivityIngestResponse,
     AnalyticsSettingUpdate,
     PlatformFeedbackRequest,
+    SERVER_OWNED_EVENT_TYPES,
 )
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+#: Every route reads its body through a ceiling before anything parses it:
+#: see `analytics.ingest_guard`.
+router = APIRouter(
+    prefix="/api/v1/analytics", tags=["analytics"], route_class=BoundedBodyRoute
+)
 
 #: Shared secret for the service-to-service ingest. Same construction as the
 #: FoodChat member assertion: unset means the endpoint is closed, not open.
@@ -72,13 +84,21 @@ def _ingest_secret() -> str:
     return (os.getenv("ANALYTICS_INGEST_SECRET") or "").strip()
 
 
-def _verify_service_signature(raw_body: bytes, header: str) -> None:
+def _verify_service_signature(
+    raw_body: bytes, header: str, *, single_use: bool = False
+) -> None:
     """Verify ``<issued_at>.<hmac-sha256(issued_at|body)>``.
 
     The timestamp is inside the signed payload, so it cannot be edited to
-    extend a captured signature's life.
+    extend a captured signature's life. With `single_use` a signature is also
+    accepted only once inside its window, so a captured request cannot be
+    replayed while it is still fresh.
+
+    The body handed in has already been bounded by the route (see
+    `analytics.ingest_guard`), and nothing parses it before this passes.
     """
     secret = _ingest_secret()
+    warn_if_short_secret(secret)
     if not secret:
         raise APIException(
             status_code=503,
@@ -105,10 +125,12 @@ def _verify_service_signature(raw_body: bytes, header: str) -> None:
         raise AuthenticationError(detail="Malformed analytics signature") from exc
     if not valid:
         raise AuthenticationError(detail="Invalid analytics signature")
+    if single_use and not REPLAYS.first_use(f"{issued_at}.{digest}"):
+        raise AuthenticationError(detail="Analytics signature already used")
 
 
 # --------------------------------------------------------------- ingest ----
-def _enforce_ingest_budget(rows: int) -> None:
+def _enforce_ingest_budget(rows: int, request: Optional[Request] = None) -> None:
     """Refuse a caller reporting more than any honest client would.
 
     Applied to every ingest endpoint and to every caller, which the platform's
@@ -121,9 +143,17 @@ def _enforce_ingest_budget(rows: int) -> None:
     Charged in rows, not requests: one request may carry two hundred
     interactions or a single page view, and only one of those is expensive.
     """
+    from analytics.device import request_ip
     from analytics.ingest_limit import LIMITER
 
-    allowed, retry_after = LIMITER.check(context.get_user_sub(), rows)
+    nbytes = 0
+    ip = None
+    if request is not None:
+        nbytes = int(getattr(request.state, "analytics_body_bytes", 0) or 0)
+        ip = request_ip(request)
+    allowed, retry_after = LIMITER.check(
+        context.get_user_sub(), rows, nbytes, ip=ip, guest=context.is_guest()
+    )
     if allowed:
         return
     RECORDER.stats.dropped_rate_limited += rows
@@ -131,8 +161,38 @@ def _enforce_ingest_budget(rows: int) -> None:
         detail=(
             "Too much activity reported at once. This limit is far above what "
             f"a browser sends; try again in {retry_after}s."
-        )
+        ),
+        retry_after=retry_after,
     )
+
+
+async def _tracking_allowed() -> bool:
+    """Whether this caller has agreed to analytics, right now.
+
+    The browser's tracking streams — page views and other client events, the
+    device a session runs on, clicks, page speed — are recorded only for a
+    person who said yes. Under opt-in that means an explicit yes; under
+    opt-out, no refusal. Before this, consent only decided whether a name was
+    attached: everybody's visits were collected and linked from the first
+    page. A current UI sends nothing before the answer; this is the server's
+    half, for every client that does not ask.
+
+    Fails closed: a consent lookup that errors means "no".
+    """
+    sub = context.get_user_sub()
+    if not sub:
+        return False
+    try:
+        return sub in await CONSENT.allowed_for({sub})
+    except Exception:
+        logger.debug("analytics.tracking_consent_lookup_failed", exc_info=True)
+        return False
+
+
+def _not_tracked() -> Dict[str, Any]:
+    """The answer for a batch dropped for want of consent. Same shape as a
+    discarded batch, so an older client carries on without retrying."""
+    return {**ActivityIngestResponse(accepted=0, discarded=True).model_dump(), "consent": False}
 
 
 
@@ -148,12 +208,21 @@ async def ingest_events(request: Request, body: ActivityEventBatch):
     identity is ephemeral by construction. What a client may *not* do is name
     the user — that comes from the token, via the request context.
     """
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
+    if not await _tracking_allowed():
+        return _not_tracked()
 
     now = datetime.now(timezone.utc)
+    accepted = 0
     for event in body.events:
+        # FoodChat's own facts. Only its signed channel may report them; a
+        # browser saying "a plan was generated" was how conversations and
+        # plans could be invented.
+        if event.type in SERVER_OWNED_EVENT_TYPES:
+            continue
+        accepted += 1
         occurred_at = event.occurred_at or now
         if occurred_at.tzinfo is None:
             occurred_at = occurred_at.replace(tzinfo=timezone.utc)
@@ -172,7 +241,7 @@ async def ingest_events(request: Request, body: ActivityEventBatch):
             capability="client_events",
             inherit_route=False,
         )
-    return ActivityIngestResponse(accepted=len(body.events)).model_dump()
+    return ActivityIngestResponse(accepted=accepted).model_dump()
 
 
 @router.post(
@@ -186,7 +255,7 @@ async def submit_platform_feedback(request: Request, body: PlatformFeedbackReque
     This is what the floating satisfaction widget has needed since it shipped:
     it has been logging ratings to the browser console and discarding them.
     """
-    _enforce_ingest_budget(1)
+    _enforce_ingest_budget(1, request)
     RECORDER.record_feedback(
         app=body.app,
         target_type=body.target_type,
@@ -213,25 +282,27 @@ async def ingest_client_session(request: Request, body: ClientSessionIn):
     the body, on purpose. A client that could state its own browser could also
     misstate it, and every device report groups by the parsed result — so a
     page that lied would not merely mislabel itself, it would invent a bucket.
-    The address never leaves this function intact: the recorder stores a
-    network prefix and nothing finer.
+    The address is the gateway's own reading of it (not a header this module
+    trusts on its own), and is kept only as a network prefix unless the
+    deployment says otherwise — see `analytics.device.ip_mode`. Nothing is
+    recorded for a caller who has not agreed to analytics.
     """
-    _enforce_ingest_budget(1)
+    _enforce_ingest_budget(1, request)
     if not RECORDER.enabled:
         return {"accepted": False, "collecting": False}
+    if not await _tracking_allowed():
+        return {"accepted": False, "collecting": True, "consent": False}
 
-    from analytics.device import client_ip, country_from_headers, country_from_ip
+    from analytics.device import country_from_headers, country_from_ip, request_ip
 
+    address = request_ip(request)
     RECORDER.record_client_session(
         session_id=body.session_id,
         user_agent=request.headers.get("user-agent"),
-        ip=client_ip(request.scope, request.headers),
-        # The ingress's answer first — it saw the connection. The local
-        # database only for clusters whose ingress stamps nothing.
-        country=(
-            country_from_headers(request.headers)
-            or country_from_ip(client_ip(request.scope, request.headers))
-        ),
+        ip=address,
+        # A header only if the deployment names one its ingress sets; the
+        # local database only for clusters whose ingress stamps nothing.
+        country=(country_from_headers(request.headers) or country_from_ip(address)),
         app=body.app,
         release=body.release,
         screen_w=body.screen_w,
@@ -259,7 +330,7 @@ async def ingest_client_errors(request: Request, body: ClientErrorBatch):
     not signed in is a whole class of fault — the sign-up page, the first
     load — and refusing those reports would hide exactly that class.
     """
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
 
@@ -301,9 +372,11 @@ async def ingest_client_errors(request: Request, body: ClientErrorBatch):
 @render()
 async def ingest_interactions(request: Request, body: InteractionBatch):
     """Record clicks, rage clicks, dead clicks and scroll depth."""
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
+    if not await _tracking_allowed():
+        return _not_tracked()
 
     for event in body.events:
         RECORDER.record_interaction(
@@ -332,9 +405,11 @@ async def ingest_interactions(request: Request, body: InteractionBatch):
 @render()
 async def ingest_vitals(request: Request, body: WebVitalBatch):
     """Record how fast pages felt, as the browser measured it."""
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
+    if not await _tracking_allowed():
+        return _not_tracked()
 
     for event in body.events:
         RECORDER.record_web_vital(
@@ -359,8 +434,13 @@ async def ingest_service_events(request: Request):
     never held — FoodChat knows a plan was generated, and only the gateway can
     say for whom.
     """
+    # Bounded by the route before this line runs, and verified before it is
+    # parsed: an unsigned caller gets no further than reading at most
+    # `ANALYTICS_INTERNAL_MAX_BYTES`.
     raw = await request.body()
-    _verify_service_signature(raw, request.headers.get(_SIGNATURE_HEADER, ""))
+    _verify_service_signature(
+        raw, request.headers.get(_SIGNATURE_HEADER, ""), single_use=True
+    )
 
     import json
 
@@ -382,6 +462,16 @@ async def ingest_service_events(request: Request):
         if not isinstance(event, dict) or not event.get("type"):
             continue
         kind = str(event.get("kind") or "event")
+        # A service reports in its own namespaces. Never the platform's own
+        # audit (`expert.*`, `admin.*`) or request rows, which the signed
+        # channel's trust in a body-supplied identity would let it forge.
+        if kind == "event" and not internal_type_allowed(str(event["type"])):
+            RECORDER.stats.dropped_disabled += 1
+            logger.info(
+                "analytics.internal_type_refused",
+                extra={"type": str(event["type"])[:64]},
+            )
+            continue
         app = str(event.get("app") or "platform")
         if app not in APPS:
             app = "platform"
@@ -439,10 +529,13 @@ async def ingest_service_events(request: Request):
                 identity=identity,
             )
         else:
+            props = event.get("props") or {}
+            if not isinstance(props, dict) or len(json.dumps(props, default=str)) > 8000:
+                props = {"truncated": True}
             RECORDER.record_event(
                 str(event["type"]),
                 app=app,
-                props=event.get("props") or {},
+                props=props,
                 route=event.get("route"),
                 capability="client_events",
                 identity=identity,
@@ -536,6 +629,76 @@ async def client_flags(request: Request):
         # same time it reaches every replica.
         "ttl_seconds": 30,
     }
+
+
+# ------------------------------------------------------- the access trail ----
+async def _audit(
+    action: str,
+    *,
+    props: Optional[Dict[str, Any]] = None,
+    target_type: Optional[str] = None,
+    target_id: Optional[str] = None,
+    required: bool = False,
+) -> None:
+    """Record a privileged read or change where no switch can lose it.
+
+    Written to `analytics.privileged_access` on the request — not queued, not
+    consent-stripped, not paused (see `analytics.audit`) — and then, as before,
+    as an activity event so the console's activity reports keep counting it.
+    `required` reads are refused (503) if the trail cannot be written.
+    """
+    await audit.record(
+        action,
+        props=props,
+        target_type=target_type,
+        target_id=target_id,
+        required=required,
+    )
+    RECORDER.record_event(action, app="console", props=props, _audited=True)
+
+
+def _caller_is_admin() -> bool:
+    """Whether the caller holds the admin role, from the token the gateway
+    verified (the same role reading every `auth()` check uses)."""
+    return "admin" in (context.get_user_roles() or [])
+
+
+class _ExportQuota:
+    """Exports per person per day, counted in this process.
+
+    An export is a read in bulk that leaves the platform as a file; a stolen
+    console token, or a script, should not be able to page through everything
+    in an afternoon. Process-local like the ingest limiter: across N replicas a
+    caller gets up to N times the quota.
+    """
+
+    def __init__(self) -> None:
+        self._used: Dict[tuple, int] = {}
+
+    def spend(self, actor: Optional[str], kind: str, limit: int) -> None:
+        day = int(time.time() // 86_400)
+        if len(self._used) > 10_000:
+            self._used = {k: v for k, v in self._used.items() if k[0] == day}
+        key = (day, actor or "-", kind)
+        if self._used.get(key, 0) >= limit:
+            raise RateLimitError(
+                detail=(
+                    f"Daily export limit reached ({limit} {kind} exports a day). "
+                    "Narrow the period or ask an administrator."
+                ),
+                retry_after=max(1, int((day + 1) * 86_400 - time.time())),
+            )
+        self._used[key] = self._used.get(key, 0) + 1
+
+
+EXPORT_QUOTA = _ExportQuota()
+
+
+def _export_limit(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, "") or default))
+    except ValueError:
+        return default
 
 
 # --------------------------------------------------------------- reports ----
@@ -640,6 +803,12 @@ _EXPORTS = {
 }
 
 
+#: Exports only an administrator may take.
+_ADMIN_ONLY_EXPORTS = frozenset({"users"})
+#: Columns an export leaves out although the screen shows them.
+_EXPORT_DROPPED_COLUMNS = {"users": frozenset({"username", "email"})}
+
+
 @router.get("/export.csv", dependencies=[Depends(auth("admin,expert"))])
 async def export_csv(
     request: Request,
@@ -669,17 +838,29 @@ async def export_csv(
     function_name, rows_key = choice
     report_fn = getattr(reports_module, function_name)
 
+    # The people list leaves the platform as a file of names and households;
+    # that is an administrator's call, not a curator's.
+    if report in _ADMIN_ONLY_EXPORTS and not _caller_is_admin():
+        raise AuthorizationError(detail=f"The '{report}' export is for administrators.")
+    EXPORT_QUOTA.spend(
+        context.get_user_sub(), "csv", _export_limit("ANALYTICS_CSV_EXPORTS_PER_DAY", 100)
+    )
+
     kwargs = {"days": days, "since": since, "until": until}
     if "limit" in report_fn.__code__.co_varnames:
         kwargs["limit"] = max(1, min(int(limit or 1000), 10_000))
     payload = await report_fn(**kwargs)
     rows = payload.get(rows_key) or []
+    # A sign-in name is often an email address. It stays on screen, where
+    # it is needed to recognise somebody; it does not travel in a file.
+    drop = _EXPORT_DROPPED_COLUMNS.get(report)
+    if drop:
+        rows = [{k: v for k, v in row.items() if k not in drop} for row in rows]
 
     # Reading a report in bulk is exactly the privileged act the platform never
     # used to record, and an export leaves the building.
-    RECORDER.record_event(
+    await _audit(
         "expert.report_exported",
-        app="console",
         props={"report": report, "rows": len(rows), "days": payload.get("days")},
     )
 
@@ -734,6 +915,10 @@ def _csv_response(report: str, payload: Dict[str, Any], rows: List[Dict[str, Any
     )
 
 
+#: What makes a spreadsheet read a cell as a formula, or as the start of one.
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n", "|", "%")
+
+
 def _csv_cell(value: Any) -> Any:
     """One value as a spreadsheet sees it.
 
@@ -742,17 +927,26 @@ def _csv_cell(value: Any) -> Any:
     `+`, `-` or `@` is a *formula* to Excel and Sheets — the classic CSV
     injection — so it is prefixed with a quote, which those tools strip on
     display but never execute.
+
+    The guard runs on the final text, after joining: a list whose first item
+    began with `=` used to pass because the check looked at the list. Leading
+    whitespace is looked through, because spreadsheets trim it before they
+    decide whether a cell is a formula.
     """
     if value is None:
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return value
     if isinstance(value, (list, tuple)):
-        return "; ".join(str(part) for part in value)
-    if isinstance(value, dict):
-        return "; ".join(f"{k}={v}" for k, v in value.items())
-    text = str(value)
-    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "; ".join(str(part) for part in value)
+    elif isinstance(value, dict):
+        text = "; ".join(f"{k}={v}" for k, v in value.items())
+    else:
+        text = str(value)
+    stripped = text.lstrip(" \u00a0")
+    if stripped[:1] in _FORMULA_PREFIXES or text[:1] in _FORMULA_PREFIXES:
         return "'" + text
     return text
 
@@ -838,9 +1032,8 @@ async def user_report(request: Request, days: int = 30, limit: int = 50, since: 
     from analytics.reports import user_activity
 
     result = await user_activity(days=days, limit=limit, since=since, until=until)
-    RECORDER.record_event(
+    await _audit(
         "expert.users_reviewed",
-        app="console",
         props={"days": days, "returned": len(result.get("users") or [])},
     )
     return result
@@ -890,9 +1083,8 @@ async def feedback_inbox_page(
         target_type=target_type,
         target_id=target_id,
     )
-    RECORDER.record_event(
+    await _audit(
         "expert.feedback_reviewed",
-        app="console",
         props={"returned": len(result.get("items") or []), "status": status},
     )
     return result
@@ -914,9 +1106,8 @@ async def update_feedback_status(
         raise DataError(detail=str(exc)) from exc
     if not changed:
         raise DataError(detail=f"No feedback with id {feedback_id}")
-    RECORDER.record_event(
+    await _audit(
         "expert.feedback_triaged",
-        app="console",
         props={"feedback_id": feedback_id, "status": body.status},
     )
     return {"id": feedback_id, "status": body.status}
@@ -945,9 +1136,8 @@ async def create_review(request: Request, body: ExpertReviewCreate):
         tags=body.tags,
         request_id=body.request_id,
     )
-    RECORDER.record_event(
+    await _audit(
         "expert.review_recorded",
-        app="console",
         props={
             "target_type": body.target_type,
             "target_id": body.target_id,
@@ -1020,9 +1210,8 @@ async def get_session_activity(
     summary = await session_summary(
         cleaned, timeline_limit=timeline_limit, timeline_offset=timeline_offset
     )
-    RECORDER.record_event(
+    await _audit(
         "expert.session_reviewed",
-        app="console",
         props={"session_id": cleaned, "events": summary.get("events", 0)},
     )
     return summary
@@ -1085,9 +1274,8 @@ async def sessions_board(
     )
     # Naming individual people is the privileged act, so it is recorded — the
     # same rule the user list follows.
-    RECORDER.record_event(
+    await _audit(
         "expert.sessions_reviewed",
-        app="console",
         props={"days": days, "returned": len(result.get("sessions") or [])},
     )
     return result
@@ -1153,9 +1341,8 @@ async def update_error_status(request: Request, fingerprint: str, body: ErrorSta
         raise DataError(str(exc)) from exc
     if not changed:
         raise DataError(f"No error group '{fingerprint}'")
-    RECORDER.record_event(
+    await _audit(
         "expert.error_triaged",
-        app="console",
         props={"fingerprint": fingerprint, "status": body.status},
     )
     return {"fingerprint": fingerprint, "status": body.status}
@@ -1231,18 +1418,55 @@ async def feedback_in_context(request: Request, feedback_id: int):
     whichever service owns the conversation, and a reviewer opens one item at a
     time. Reading somebody's conversation is a privileged act even in service
     of reviewing their complaint, so it is recorded like every other one.
-    """
-    from analytics.reports import feedback_context
 
+    A FoodChat rating's context is part of a conversation, so it follows the
+    conversation rule (`analytics.transcripts`): administrators only, and only
+    when the account holder agreed to research use. A FoodScholar answer is the
+    question and the answer the expert review surface already shows.
+    """
+    from analytics.reports import feedback_context, feedback_record
+
+    record = await feedback_record(feedback_id)
+    if record is None:
+        raise DataError(f"No feedback with id {feedback_id}")
+    if record.get("target_type") == "chat_message":
+        withheld = await _chat_context_withheld(record)
+        if withheld:
+            await _audit(
+                "expert.feedback_context_withheld",
+                props={"feedback_id": feedback_id, "target_type": "chat_message"},
+            )
+            return {
+                "feedback": record,
+                "kind": "chat_message",
+                "available": False,
+                "withheld": True,
+                "reason": withheld,
+                "exchange": None,
+            }
+    await _audit(
+        "expert.feedback_context_read",
+        props={"feedback_id": feedback_id, "target_type": record.get("target_type")},
+        required=record.get("target_type") == "chat_message",
+    )
     result = await feedback_context(feedback_id)
     if result is None:
         raise DataError(f"No feedback with id {feedback_id}")
-    RECORDER.record_event(
-        "expert.feedback_context_read",
-        app="console",
-        props={"feedback_id": feedback_id, "target_type": result.get("kind")},
-    )
     return result
+
+
+async def _chat_context_withheld(record: Dict[str, Any]) -> Optional[str]:
+    """Why a FoodChat rating's conversation may not be shown, or None."""
+    from analytics import transcripts
+
+    if not _caller_is_admin():
+        return "Conversation excerpts are shown to administrators only."
+    owner = record.get("user_id")
+    if not owner:
+        return transcripts.UNKNOWN_OWNER_REASON
+    if owner not in await transcripts.readable_owners([owner]):
+        return transcripts.NO_CONSENT_REASON
+    return None
 
 
 @router.get("/foodchat/plans/{plan_id}", dependencies=[Depends(auth("admin,expert"))])
@@ -1260,9 +1484,8 @@ async def foodchat_plan_review(request: Request, plan_id: str):
     if not cleaned:
         raise DataError(detail="Malformed plan id")
     result = await plan_review(cleaned)
-    RECORDER.record_event(
+    await _audit(
         "expert.plan_read",
-        app="console",
         props={"plan_id": cleaned, "available": result["available"]},
     )
     return result
@@ -1318,9 +1541,8 @@ async def foodchat_conversation_list(
         limit=limit, offset=offset,
         **_conversation_filters(days, since, until, intent, outcome, who, search, min_turns),
     )
-    RECORDER.record_event(
+    await _audit(
         "expert.conversations_reviewed",
-        app="console",
         props={"days": result.get("days"), "returned": len(result.get("conversations") or [])},
     )
     return result
@@ -1364,14 +1586,16 @@ async def foodchat_conversation_list_csv(
     """
     from analytics.reports import foodchat_conversations
 
+    EXPORT_QUOTA.spend(
+        context.get_user_sub(), "csv", _export_limit("ANALYTICS_CSV_EXPORTS_PER_DAY", 100)
+    )
     result = await foodchat_conversations(
         limit=limit, offset=offset,
         **_conversation_filters(days, since, until, intent, outcome, who, search, min_turns),
     )
     rows = [_conversation_csv_row(row) for row in result.get("conversations") or []]
-    RECORDER.record_event(
+    await _audit(
         "expert.report_exported",
-        app="console",
         props={"report": "foodchat-conversations", "rows": len(rows), "days": result.get("days")},
     )
     return _csv_response("foodchat-conversations", result, rows)
@@ -1382,7 +1606,7 @@ async def foodchat_conversation_list_csv(
 MAX_TRANSCRIPT_EXPORT = 500
 
 
-@router.get("/foodchat/conversations.jsonl", dependencies=[Depends(auth("admin,expert"))])
+@router.get("/foodchat/conversations.jsonl", dependencies=[Depends(auth("admin"))])
 async def foodchat_conversation_export(
     request: Request,
     days: int = 30,
@@ -1401,39 +1625,55 @@ async def foodchat_conversation_export(
     The list's rows, each with its messages (role, text, the intent FoodChat
     read, the plan a reply made) and its plans with what they were asked for.
     The same filters as the list; at most 500 conversations a call, the next
-    page with `offset`. The first line of the response headers says how many
-    matched (`X-Total-Count`).
+    page with `offset`. `X-Total-Count` says how many matched the filters and
+    `X-Withheld-Count` how many of this page were left out.
 
-    This is the widest read the console offers: what people typed, in bulk,
-    leaving the platform as a file. So it is reviewers only like every other
-    read here, no account, profile or household id is in the file (a
-    conversation is named by its own id and the visits it happened in), and it
-    is recorded twice over — the export as a whole, and each conversation in
-    it as a conversation read, exactly as if it had been opened on screen.
+    The widest read the console offers — what people typed, in bulk, leaving
+    the platform as a file — so it follows the conversation rule
+    (`analytics.transcripts`): administrators only; only conversations whose
+    account holder agreed to research use; never a guest's. No account,
+    profile or household id is in the file. The export and every conversation
+    in it are written to the access trail before anything is read, and a
+    person may take a limited number of these a day.
     """
     import json
 
+    from analytics import transcripts
     from analytics.reports import conversations_with_transcripts, foodchat_conversations
 
+    if who == "guests":
+        raise DataError(detail="Guest conversations are never exported.")
+    EXPORT_QUOTA.spend(
+        context.get_user_sub(),
+        "transcript",
+        _export_limit("ANALYTICS_TRANSCRIPT_EXPORTS_PER_DAY", 20),
+    )
     result = await foodchat_conversations(
         limit=max(1, min(int(limit or 200), MAX_TRANSCRIPT_EXPORT)), offset=offset,
         **_conversation_filters(days, since, until, intent, outcome, who, search, min_turns),
     )
+    readable, withheld = await transcripts.filter_readable(result.get("conversations") or [])
     conversations = [
         {key: value for key, value in row.items() if key != "user_id"}
-        for row in result.get("conversations") or []
+        for row in readable
     ]
-    RECORDER.record_event(
+    await _audit(
         "expert.conversations_exported",
-        app="console",
-        props={"rows": len(conversations), "days": result.get("days"), "offset": result.get("offset")},
+        props={
+            "rows": len(conversations),
+            "withheld": withheld,
+            "days": result.get("days"),
+            "offset": result.get("offset"),
+        },
+        required=True,
     )
-    for row in conversations:
-        RECORDER.record_event(
-            "expert.conversation_read",
-            app="console",
-            props={"session_id": row["conversation_id"], "via": "export"},
-        )
+    await audit.record_many(
+        "expert.conversation_read",
+        [row["conversation_id"] for row in conversations],
+        target_type="conversation",
+        props={"via": "export"},
+        required=True,
+    )
 
     async def generate():
         async for record in conversations_with_transcripts(conversations):
@@ -1446,31 +1686,49 @@ async def foodchat_conversation_export(
         headers={
             "Content-Disposition": f'attachment; filename="wisefood-foodchat-conversations-{stamp}.jsonl"',
             "X-Total-Count": str(result.get("total") or 0),
+            "X-Withheld-Count": str(withheld),
         },
     )
 
 
-@router.get("/foodchat/conversations/{session_id}", dependencies=[Depends(auth("admin,expert"))])
+@router.get("/foodchat/conversations/{session_id}", dependencies=[Depends(auth("admin"))])
 @render()
 async def foodchat_conversation_review(request: Request, session_id: str):
     """What was said in one FoodChat conversation, turn by turn.
 
     Opened from a session's story, one conversation at a time. Unlike a plan,
     this is what the member typed, so it is the most personal read the console
-    offers: reviewers only, and every read is recorded.
+    offers and follows the conversation rule (`analytics.transcripts`):
+    administrators only, research consent required, never a guest's. The read
+    is written to the access trail before FoodChat is asked; a conversation
+    that may not be shown answers `withheld` with the reason, and is not
+    fetched at all.
     """
+    from analytics import transcripts
     from analytics.reports import conversation_transcript
 
     cleaned = context.clean_id(session_id)
     if not cleaned:
         raise DataError(detail="Malformed conversation id")
-    result = await conversation_transcript(cleaned)
-    RECORDER.record_event(
+    reason = await transcripts.check_conversation(cleaned)
+    if reason:
+        await _audit(
+            "expert.conversation_withheld",
+            props={"session_id": cleaned},
+        )
+        return {
+            "session_id": cleaned,
+            "available": False,
+            "withheld": True,
+            "reason": reason,
+            "transcript": None,
+        }
+    await _audit(
         "expert.conversation_read",
-        app="console",
-        props={"session_id": cleaned, "available": result["available"]},
+        props={"session_id": cleaned},
+        required=True,
     )
-    return result
+    return await conversation_transcript(cleaned)
 
 
 @router.post("/feedback/counts", dependencies=[Depends(auth("admin,expert"))])
@@ -1496,7 +1754,7 @@ async def analytics_health(request: Request):
     The queue depth and the drop counters are the point: "no data" and "we are
     throwing data away" look identical in the console otherwise.
     """
-    return RECORDER.health()
+    return {**RECORDER.health(), "privileged_trail": audit.health()}
 
 
 @router.get("/settings", dependencies=[Depends(auth("admin"))])
@@ -1568,6 +1826,18 @@ async def put_analytics_setting(
 
     user = kutils.current_user(request)
     actor = (user or {}).get("sub")
+    # Written to the access trail BEFORE the change, so the record survives
+    # whatever the change switches off — `apps.console` used to drop the very
+    # event recording that it had been turned off. Turning the trail itself
+    # off is refused unless that change can be recorded.
+    previous = SETTINGS.get(key)
+    await audit.record(
+        "admin.settings_changed",
+        target_type="setting",
+        target_id=key,
+        props={"key": key, "value": value, "previous": previous},
+        required=key.startswith("audit."),
+    )
     await SETTINGS.put(key, value, actor)
     values = await SETTINGS.refresh_if_stale()
 
@@ -1577,6 +1847,7 @@ async def put_analytics_setting(
         "admin.settings_changed",
         app="console",
         props={"key": key, "value": value},
+        _audited=True,
     )
     logger.info(
         "analytics.setting_changed",

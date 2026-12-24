@@ -256,7 +256,9 @@ class TestReadingAConversation:
         )
         dependency = route.dependencies[0].dependency
         required = inspect.getclosurevars(dependency).nonlocals.get("required")
-        assert sorted(required) == ["admin", "expert"]
+        # What a member typed: administrators only (AN-1), and the read is
+        # written to the access trail before anything is fetched.
+        assert sorted(required) == ["admin"]
         assert '"expert.conversation_read"' in inspect.getsource(analytics.foodchat_conversation_review)
 
     def _read(self, monkeypatch, outcome):

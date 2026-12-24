@@ -127,9 +127,14 @@ class TestAddress:
         for address in ("81.4.127.66", "10.11.12.13", "203.0.113.99"):
             assert truncate_ip(address).endswith(".0/24")
 
-    def test_country_comes_only_from_the_ingress(self):
+    def test_country_comes_only_from_the_ingress(self, monkeypatch):
+        # No header is believed unless the deployment names the one its
+        # ingress sets: anything else is whatever the browser chose to send.
+        monkeypatch.delenv("ANALYTICS_TRUSTED_COUNTRY_HEADER", raising=False)
+        assert country_from_headers({"cf-ipcountry": "si"}) is None
+        monkeypatch.setenv("ANALYTICS_TRUSTED_COUNTRY_HEADER", "cf-ipcountry")
         assert country_from_headers({"cf-ipcountry": "si"}) == "SI"
-        assert country_from_headers({"x-geo-country": "HU"}) == "HU"
+        assert country_from_headers({"x-geo-country": "HU"}) is None
         # Cloudflare's "unknown" and "Tor" are not countries.
         assert country_from_headers({"cf-ipcountry": "XX"}) is None
         assert country_from_headers({"cf-ipcountry": "T1"}) is None
