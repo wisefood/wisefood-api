@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import random
@@ -43,7 +44,10 @@ _IDENTITY_COLUMNS = ("user_id", "member_id", "household_id")
 #: Columns that hold something the user typed, stripped alongside identity
 #: unless raw-text capture is on and the user consented.
 _TEXT_COLUMNS = {
-    "search_query": ("raw_query",),
+    # Both spellings of what was typed. `normalized_query` is the same text
+    # lower-cased, so keeping it while dropping `raw_query` kept the search;
+    # `query_hash` is what lets an unconsented query still be counted.
+    "search_query": ("raw_query", "normalized_query"),
     "feedback": ("comment",),
     # A full user agent identifies a device across visits, so it is treated as
     # identity rather than as environment. The parsed browser, OS and form
@@ -51,6 +55,9 @@ _TEXT_COLUMNS = {
     # is not listed because it never arrives whole — the recorder stores a /24
     # or /48 network and nothing finer, which is the point of truncating it.
     "client_session": ("user_agent",),
+    # The concrete page a click happened on. A route pattern (`path`) says
+    # which page; the address says which recipe, which share link.
+    "ui_interaction": ("page_path",),
     # Only the free-form context object. An error's message, stack and
     # breadcrumbs are redacted and truncated at record time — that is where
     # the privacy control for them lives — and stripping them again here would
@@ -131,6 +138,12 @@ _CORRELATE_INTERVAL_SECONDS = 60.0
 _MAX_EVENT_AGE_SECONDS = 24 * 3600
 
 _WS = re.compile(r"\s+")
+
+#: Longest query text kept. Search boxes and the Q&A field are far shorter.
+_MAX_QUERY_CHARS = 512
+
+#: A row consent or session binding decided must not be written at all.
+_DROPPED = "_dropped"
 
 #: Queued to ask the drain worker to finish and exit. Sent through the queue
 #: rather than set as a flag so a worker blocked waiting for events wakes up
@@ -320,29 +333,73 @@ def _fingerprint(
     return hashlib.sha256("|".join(parts).encode("utf-8", "replace")).hexdigest()[:64]
 
 
+#: What one stored breadcrumb may weigh, serialised, after cleaning.
+_MAX_CRUMB_CHARS = 1024
+#: Keys and list items kept at each level of a crumb.
+_MAX_CRUMB_KEYS = 12
+
+
+def _bound_crumb_value(value: Any, depth: int) -> Any:
+    """A breadcrumb value cut down to something small and redacted.
+
+    Scalars stay as they are and strings are redacted. One level of nesting is
+    kept, because the browser sends `{t, type, data: {...}}`; anything deeper
+    is serialised and cut, so no client can make a crumb arbitrarily large by
+    nesting lists inside it — which is how one error batch could carry
+    hundreds of megabytes into JSONB.
+    """
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _redact(value, limit=200 if depth == 0 else 120)
+    if depth == 0 and isinstance(value, dict):
+        return {
+            str(key)[:32]: _bound_crumb_value(inner, depth + 1)
+            for key, inner in list(value.items())[:_MAX_CRUMB_KEYS]
+            if key not in _TEXT_PROP_KEYS
+        }
+    if depth == 0 and isinstance(value, (list, tuple)):
+        return [_bound_crumb_value(inner, depth + 1) for inner in list(value)[:_MAX_CRUMB_KEYS]]
+    try:
+        text = json.dumps(value, default=str)
+    except Exception:
+        text = str(value)
+    return _redact(text, limit=120)
+
+
 def _clean_breadcrumbs(crumbs: Optional[List[Any]], keep: int = 20) -> List[Any]:
     """The last few things that happened, with the text taken out.
 
     Breadcrumbs are what turn a stack trace into a reproduction and they are
     also the easiest place to leak something typed, so every string value in
     them goes through the same redaction as the message, and only the most
-    recent are kept.
+    recent are kept. Every other value is bounded too: see
+    `_bound_crumb_value`.
     """
     if not isinstance(crumbs, list):
         return []
     cleaned: List[Any] = []
     for crumb in crumbs[-keep:]:
         if isinstance(crumb, dict):
-            cleaned.append(
-                {
-                    str(key)[:32]: (
-                        _redact(value, limit=200) if isinstance(value, str) else value
-                    )
-                    for key, value in list(crumb.items())[:12]
-                    # A crumb carrying what someone typed is not a breadcrumb.
-                    if key not in _TEXT_PROP_KEYS
+            bounded = {
+                str(key)[:32]: _bound_crumb_value(value, 0)
+                for key, value in list(crumb.items())[:_MAX_CRUMB_KEYS]
+                # A crumb carrying what someone typed is not a breadcrumb.
+                if key not in _TEXT_PROP_KEYS
+            }
+            try:
+                size = len(json.dumps(bounded, default=str))
+            except Exception:
+                size = _MAX_CRUMB_CHARS + 1
+            if size > _MAX_CRUMB_CHARS:
+                # Still too heavy after bounding each value: keep what kind
+                # of step it was, and say the rest was cut.
+                bounded = {
+                    "type": _bound_crumb_value(crumb.get("type"), 1),
+                    "t": _bound_crumb_value(crumb.get("t"), 1),
+                    "truncated": True,
                 }
-            )
+            cleaned.append(bounded)
         elif isinstance(crumb, str):
             cleaned.append(_redact(crumb, limit=200))
     return cleaned
@@ -390,6 +447,22 @@ def _redact_label(value: Optional[str]) -> Optional[str]:
         return None
     cleaned = " ".join(_redact(str(value)).split())
     return cleaned[:80] or None
+
+
+def _safe_page_path(value: Optional[str]) -> Optional[str]:
+    from schemas import safe_page_path
+
+    return safe_page_path(value)
+
+
+def _valid_session(value: Any) -> Optional[str]:
+    """A client session reference, or None if it is not one a client mints."""
+    if not value:
+        return None
+    from schemas import valid_client_session_id
+
+    text = str(value)
+    return text if valid_client_session_id(text) else None
 
 
 def _clamp_pct(value: Optional[int]) -> Optional[int]:
@@ -731,6 +804,10 @@ class ActivityRecorder:
         try:
             if not self._admit(app, "search_queries", sampled=False):
                 return
+            # The signed service ingest passes whatever a service sent; a
+            # search box does not produce more than this.
+            if raw_query is not None:
+                raw_query = str(raw_query)[:_MAX_QUERY_CHARS]
             normalized = normalize_query(raw_query)
             identity = self._identity(identity)
             identity.pop("household_id", None)
@@ -1176,7 +1253,9 @@ class ActivityRecorder:
                             else None
                         ),
                         "element_role": (element_role or None) and str(element_role)[:32],
-                        "page_path": (page_path or None) and str(page_path)[:255],
+                        # Validated at the endpoint; checked again here for
+                        # any other caller, so nothing unsafe is stored.
+                        "page_path": _safe_page_path(page_path),
                         "x_pct": _clamp_pct(x_pct),
                         "y_pct": _clamp_pct(y_pct),
                         "viewport_w": viewport_w,
@@ -1354,6 +1433,15 @@ class ActivityRecorder:
         them. The window is one flush interval, so in normal use an action taken
         after granting consent is attributed and one taken after withdrawing is
         not — which is what a person clicking the toggle expects.
+
+        Without consent a row keeps no identity, no text the person typed and
+        no browser session reference: the session id is what ties one visit's
+        rows into a story, and a story about somebody who did not agree to one
+        is exactly what opt-in consent rules out. Their device row is not
+        written at all, so neither is the address it would carry.
+
+        With consent, a row that names a session another person owns loses the
+        reference (see `_bind_sessions`).
         """
         user_ids = {
             row.values.get("user_id") for row in batch if row.values.get("user_id")
@@ -1361,19 +1449,38 @@ class ActivityRecorder:
         allowed = await CONSENT.allowed_for(user_ids) if user_ids else set()
         keep_text = SETTINGS.captures("raw_query_text")
         for row in batch:
+            if "client_session_id" in row.values:
+                row.values["client_session_id"] = _valid_session(
+                    row.values.get("client_session_id")
+                )
             user_id = row.values.get("user_id")
             if user_id and user_id in allowed:
                 if not keep_text:
                     for column in _TEXT_COLUMNS.get(row.table, ()):
+                        if row.table == "ui_interaction":
+                            continue  # an address is not typed text
                         row.values[column] = None
+                    props = row.values.get("props")
+                    if isinstance(props, dict) and props:
+                        row.values["props"] = {
+                            key: value for key, value in props.items()
+                            if key not in _TEXT_PROP_KEYS
+                        }
                 continue
             if user_id:
                 self.stats.identities_stripped += 1
+            if row.table == "client_session":
+                # The device a session ran on, its address and its user agent
+                # exist only to describe a consenting person's visit.
+                row.table = _DROPPED
+                continue
             for column in _IDENTITY_COLUMNS:
                 if column in row.values:
                     row.values[column] = None
             if "roles" in row.values:
                 row.values["roles"] = None
+            if "client_session_id" in row.values:
+                row.values["client_session_id"] = None
             for column in _TEXT_COLUMNS.get(row.table, ()):
                 row.values[column] = None
             # `props` is client-supplied JSON and can hold whatever a page put
@@ -1386,6 +1493,74 @@ class ActivityRecorder:
                     for key, value in props.items()
                     if key not in _TEXT_PROP_KEYS and _prop_is_safe(key, value)
                 }
+        await self._bind_sessions(batch)
+
+    async def _bind_sessions(self, batch: List[Row]) -> None:
+        """Keep one person's rows out of another person's session.
+
+        A session reference is shown in the page footer and quoted to support,
+        so it is not a secret. Anyone holding one could send it as their own
+        `X-Client-Session` and have their searches, chats and errors filed in
+        that visit's story. A session belongs to the first consenting person
+        its device row was written for; a row from anybody else keeps its data
+        and loses the reference.
+
+        One indexed lookup per batch, for the references in it. A lookup that
+        fails keeps the references: the batch is about to be written to the
+        same database, and refusing every session link because the device
+        table is unavailable would empty the session board for nothing.
+        """
+        wanted = {
+            row.values["client_session_id"]
+            for row in batch
+            if row.table != _DROPPED
+            and row.values.get("client_session_id")
+            and row.values.get("user_id")
+        }
+        sessions = {
+            row.values["session_id"]
+            for row in batch
+            if row.table == "client_session" and row.values.get("session_id")
+        }
+        if not wanted and not sessions:
+            return
+        try:
+            owners = await self._session_owners(wanted | sessions)
+        except Exception:
+            logger.debug("analytics.session_owner_lookup_failed", exc_info=True)
+            return
+        for row in batch:
+            if row.table == "client_session":
+                owner = owners.get(row.values.get("session_id"))
+                if owner and owner != row.values.get("user_id"):
+                    row.table = _DROPPED
+                continue
+            reference = row.values.get("client_session_id")
+            owner = owners.get(reference) if reference else None
+            if owner and row.values.get("user_id") and owner != row.values.get("user_id"):
+                row.values["client_session_id"] = None
+
+    @staticmethod
+    async def _session_owners(session_ids) -> Dict[str, str]:
+        """session id -> the user its device row was written for."""
+        ids = [sid for sid in session_ids if sid]
+        if not ids:
+            return {}
+        from sqlalchemy import select
+
+        from analytics.db import session_factory
+        from sql import ClientSession
+
+        async with session_factory()() as db:
+            rows = (
+                await db.execute(
+                    select(ClientSession.session_id, ClientSession.user_id).where(
+                        ClientSession.session_id.in_(ids),
+                        ClientSession.user_id.isnot(None),
+                    )
+                )
+            ).all()
+        return {sid: uid for sid, uid in rows}
 
     @staticmethod
     def _tables():
@@ -1474,8 +1649,10 @@ class ActivityRecorder:
                 continue
             grouped.setdefault(row.table, []).append(self._coerce(table, row.values))
 
+        if not grouped:
+            return
         if await self._insert(grouped, tables):
-            self.stats.written += len(batch)
+            self.stats.written += sum(len(rows) for rows in grouped.values())
             self.stats.last_flush_at = datetime.now(timezone.utc).isoformat()
             return
 
@@ -1524,6 +1701,8 @@ class ActivityRecorder:
             else:
                 merged[key] = dict(row)
 
+        from sqlalchemy import or_
+
         for values in merged.values():
             statement = pg_insert(table).values(**values)
             updates = {
@@ -1533,6 +1712,16 @@ class ActivityRecorder:
                 for column in table.columns
                 if column.name not in ("session_id", "started_at", "events", "errors", "pages")
             }
+            # Who the session is, and what it ran from, are settled by the
+            # first report and never rewritten by a later one: a later report
+            # quoting the same reference is not evidence about the original
+            # visit, and letting it win is how one caller overwrote another's
+            # device, address and name.
+            for column in ("user_id", "member_id", "ip_prefix", "user_agent"):
+                if column in table.c:
+                    updates[column] = func.coalesce(
+                        table.c[column], statement.excluded[column]
+                    )
             updates["started_at"] = func.least(
                 statement.excluded.started_at, table.c.started_at
             )
@@ -1541,7 +1730,13 @@ class ActivityRecorder:
             )
             await db.execute(
                 statement.on_conflict_do_update(
-                    index_elements=["session_id"], set_=updates
+                    index_elements=["session_id"],
+                    set_=updates,
+                    # Only the session's own person refines it.
+                    where=or_(
+                        table.c.user_id.is_(None),
+                        table.c.user_id == statement.excluded.user_id,
+                    ),
                 )
             )
 

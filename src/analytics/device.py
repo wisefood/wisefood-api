@@ -144,30 +144,42 @@ def _major(match: "re.Match") -> Optional[str]:
     return ".".join(parts[:2])[:24]
 
 
-#: Whether the whole address is kept.
+#: How much of an address is kept: `prefix` (default), `none` or `full`.
 #:
-#: Off by default, and this is the one setting here with a real consequence.
 #: An IP address identifies a household and is personal data under GDPR; a /24
-#: prefix is enough to spot one broken office network and not enough to name
-#: anybody. Turning it on is a deliberate choice by the platform's controller,
-#: and it belongs in the DPIA — it does not change what is *collected*, only
-#: how precisely it is kept.
+#: (IPv4) or /48 (IPv6) prefix is enough to spot one broken office network and
+#: not enough to name anybody. `none` keeps nothing at all.
 #:
-#: It also cannot be applied retroactively: rows written while this was off
-#: hold a prefix, and the rest of the address is gone.
-KEEP_FULL_IP = (os.getenv("ANALYTICS_KEEP_FULL_IP", "").strip().lower()
-                in ("1", "true", "yes"))
+#: `full` keeps the whole address, and only for a visitor who agreed to
+#: analytics: the device row that carries it is written for consenting people
+#: alone (`ActivityRecorder._apply_consent` drops the rest). It is a deliberate
+#: choice by the platform's controller and belongs in the DPIA. The older
+#: `ANALYTICS_KEEP_FULL_IP=true` means `full`.
+#:
+#: It cannot be applied retroactively: rows written under `prefix` hold a
+#: prefix, and the rest of the address is gone.
+def ip_mode() -> str:
+    raw = (os.getenv("ANALYTICS_IP_MODE", "") or "").strip().lower()
+    if raw in ("prefix", "none", "full"):
+        return raw
+    if (os.getenv("ANALYTICS_KEEP_FULL_IP", "") or "").strip().lower() in ("1", "true", "yes"):
+        return "full"
+    return "prefix"
 
 
-def truncate_ip(raw: Optional[str]) -> Optional[str]:
-    """The address, or the network it is on, depending on ANALYTICS_KEEP_FULL_IP.
+#: Kept for anything that still imports it; `ip_mode()` is what decides.
+KEEP_FULL_IP = ip_mode() == "full"
 
-    With the flag off — the default — IPv4 keeps its first three octets and
-    IPv6 its first three groups, returned in a form that reads as deliberately
-    incomplete (`81.4.127.0/24`) so nobody downstream mistakes it for an
-    address. With it on, the address is stored as given.
+
+def truncate_ip(raw: Optional[str], mode: Optional[str] = None) -> Optional[str]:
+    """The network an address is on, nothing, or the address, per `ip_mode()`.
+
+    By default IPv4 keeps its first three octets and IPv6 its first three
+    groups, returned in a form that reads as deliberately incomplete
+    (`81.4.127.0/24`) so nobody downstream mistakes it for an address.
     """
-    if not raw:
+    mode = mode or ip_mode()
+    if not raw or mode == "none":
         return None
     candidate = str(raw).strip()
     if not candidate:
@@ -185,7 +197,7 @@ def truncate_ip(raw: Optional[str]) -> Optional[str]:
         return None
     if address.is_loopback or address.is_unspecified:
         return None
-    if KEEP_FULL_IP:
+    if mode == "full":
         return str(address)
     try:
         if address.version == 4:
@@ -195,27 +207,26 @@ def truncate_ip(raw: Optional[str]) -> Optional[str]:
         return None
 
 
-#: Headers an ingress or CDN uses to state the caller's country. Read only —
-#: nothing here resolves an address to a place itself, because that needs a geo
-#: database this platform does not ship, and a wrong country is worse than none.
-_COUNTRY_HEADERS = (
-    "cf-ipcountry",
-    "x-geo-country",
-    "x-country-code",
-    "x-appengine-country",
-)
-
-
 def country_from_headers(headers) -> Optional[str]:
-    """A two-letter country from whatever the ingress stamped, or None."""
-    for name in _COUNTRY_HEADERS:
-        value = headers.get(name)
-        if not value:
-            continue
-        code = str(value).strip().upper()
-        # "XX" and "T1" are what Cloudflare sends for unknown and for Tor.
-        if len(code) == 2 and code.isalpha() and code not in ("XX", "T1"):
-            return code
+    """A two-letter country from the header the ingress is trusted to set.
+
+    Only one header, and only when the deployment names it in
+    `ANALYTICS_TRUSTED_COUNTRY_HEADER` (e.g. `cf-ipcountry` behind Cloudflare).
+    Reading every common geo header meant reading whatever the browser chose to
+    send, because nothing in front of this platform sets or strips them. Unset
+    means no header is believed; the local GeoIP database, if mounted, still
+    answers from the address.
+    """
+    name = (os.getenv("ANALYTICS_TRUSTED_COUNTRY_HEADER", "") or "").strip().lower()
+    if not name:
+        return None
+    value = headers.get(name)
+    if not value:
+        return None
+    code = str(value).strip().upper()
+    # "XX" and "T1" are what Cloudflare sends for unknown and for Tor.
+    if len(code) == 2 and code.isalpha() and code not in ("XX", "T1"):
+        return code
     return None
 
 
@@ -273,15 +284,89 @@ def country_from_ip(raw: Optional[str]) -> Optional[str]:
         return None
 
 
-def client_ip(scope, headers) -> Optional[str]:
-    """The caller's address as the platform sees it, before truncation.
+def request_ip(request) -> Optional[str]:
+    """The caller's address, before truncation, as far as it can be trusted.
 
-    Behind an ingress the socket address is the ingress, so the forwarded
-    header is preferred. That header is client-settable when nothing strips it,
-    which is why the result only ever reaches storage truncated.
+    Never the first `X-Forwarded-For` entry: that is whatever the client wrote
+    whenever a proxy appends rather than overwrites. The gateway's own
+    `clientip.client_ip` (GW-9) decides — the socket peer, and the forwarded
+    chain read from the right only through trusted proxies — so analytics and
+    the IP rate limits agree on who is calling. Until that module is on this
+    branch, `_resolve_client_ip` below is a copy of the same rule.
     """
-    forwarded = headers.get("x-forwarded-for") or headers.get("x-real-ip")
-    if forwarded:
-        return forwarded
-    client = scope.get("client")
-    return client[0] if client else None
+    try:
+        from clientip import client_ip as gateway_client_ip  # the gateway's (GW-9)
+    except ImportError:
+        gateway_client_ip = None
+    try:
+        if gateway_client_ip is not None:
+            value = gateway_client_ip(request)
+        else:
+            peer = request.client.host if getattr(request, "client", None) else None
+            value = _resolve_client_ip(peer, request.headers.get("x-forwarded-for"))
+    except Exception:
+        return None
+    if not value or value == "unknown":
+        return None
+    return str(value)
+
+
+# --- A copy of the gateway's `clientip.resolve` (branch fix/security-gateway-
+# 2026-12-24, GW-9). Used only while that module is absent; delete this block
+# once both branches are merged and `clientip` is importable everywhere.
+_DEFAULT_TRUSTED_PROXIES = (
+    "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7"
+)
+
+
+def _trusted_networks():
+    networks = []
+    for part in os.getenv("TRUSTED_PROXY_CIDRS", _DEFAULT_TRUSTED_PROXIES).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def _parse_address(value: str):
+    value = (value or "").strip().strip('"')
+    if not value:
+        return None
+    if value.startswith("["):
+        value = value[1:].split("]", 1)[0]
+    elif value.count(":") == 1 and "." in value:
+        value = value.split(":", 1)[0]
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(address, networks) -> bool:
+    return any(address in network for network in networks if address.version == network.version)
+
+
+def _resolve_client_ip(peer: Optional[str], forwarded_for: Optional[str]) -> Optional[str]:
+    """The client address: the peer, or through trusted proxies the right-most
+    untrusted `X-Forwarded-For` hop (or exactly TRUSTED_PROXY_HOPS from the
+    right, when the deployment sets it)."""
+    peer_ip = _parse_address(peer or "")
+    if peer_ip is None:
+        return peer or None
+    networks = _trusted_networks()
+    if not _is_trusted_proxy(peer_ip, networks):
+        return str(peer_ip)
+    hops = [hop for hop in (_parse_address(p) for p in (forwarded_for or "").split(",")) if hop]
+    if not hops:
+        return str(peer_ip)
+    raw_hops = (os.getenv("TRUSTED_PROXY_HOPS") or "").strip()
+    if raw_hops.isdigit() and int(raw_hops) > 0:
+        return str(hops[-min(int(raw_hops), len(hops))])
+    for hop in reversed(hops):
+        if not _is_trusted_proxy(hop, networks):
+            return str(hop)
+    return str(hops[0])

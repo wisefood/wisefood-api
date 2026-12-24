@@ -279,10 +279,11 @@ class TestConsent:
             assert row.values["user_id"] is None
             assert row.values["member_id"] is None
         search = next(r for r in batch if r.table == "search_query")
-        # The text they typed goes with the identity; the normalised form and
-        # the hash stay, so the query still counts towards trending.
+        # The text they typed goes with the identity — both spellings of it:
+        # the normalised form is the same words lower-cased. Only the hash
+        # stays, so the query still counts towards trending.
         assert search.values["raw_query"] is None
-        assert search.values["normalized_query"] == "secret diet"
+        assert search.values["normalized_query"] is None
         assert search.values["query_hash"] is not None
         assert recorder.stats.identities_stripped == 2
 

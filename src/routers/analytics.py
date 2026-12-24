@@ -30,13 +30,20 @@ from fastapi.responses import StreamingResponse
 
 import context
 import kutils
-from analytics import APPS, DEFAULTS, RECORDER, SETTINGS
+from analytics import APPS, DEFAULTS, RECORDER, SETTINGS, audit
+from analytics.ingest_guard import (
+    REPLAYS,
+    BoundedBodyRoute,
+    internal_type_allowed,
+    warn_if_short_secret,
+)
 from analytics.settings import CONSENT
 from auth import auth
 from budget import guest_budget
 from exceptions import (
     APIException,
     AuthenticationError,
+    AuthorizationError,
     DataError,
     RateLimitError,
 )
@@ -54,11 +61,16 @@ from schemas import (
     ActivityIngestResponse,
     AnalyticsSettingUpdate,
     PlatformFeedbackRequest,
+    SERVER_OWNED_EVENT_TYPES,
 )
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+#: Every route reads its body through a ceiling before anything parses it:
+#: see `analytics.ingest_guard`.
+router = APIRouter(
+    prefix="/api/v1/analytics", tags=["analytics"], route_class=BoundedBodyRoute
+)
 
 #: Shared secret for the service-to-service ingest. Same construction as the
 #: FoodChat member assertion: unset means the endpoint is closed, not open.
@@ -72,13 +84,21 @@ def _ingest_secret() -> str:
     return (os.getenv("ANALYTICS_INGEST_SECRET") or "").strip()
 
 
-def _verify_service_signature(raw_body: bytes, header: str) -> None:
+def _verify_service_signature(
+    raw_body: bytes, header: str, *, single_use: bool = False
+) -> None:
     """Verify ``<issued_at>.<hmac-sha256(issued_at|body)>``.
 
     The timestamp is inside the signed payload, so it cannot be edited to
-    extend a captured signature's life.
+    extend a captured signature's life. With `single_use` a signature is also
+    accepted only once inside its window, so a captured request cannot be
+    replayed while it is still fresh.
+
+    The body handed in has already been bounded by the route (see
+    `analytics.ingest_guard`), and nothing parses it before this passes.
     """
     secret = _ingest_secret()
+    warn_if_short_secret(secret)
     if not secret:
         raise APIException(
             status_code=503,
@@ -105,10 +125,12 @@ def _verify_service_signature(raw_body: bytes, header: str) -> None:
         raise AuthenticationError(detail="Malformed analytics signature") from exc
     if not valid:
         raise AuthenticationError(detail="Invalid analytics signature")
+    if single_use and not REPLAYS.first_use(f"{issued_at}.{digest}"):
+        raise AuthenticationError(detail="Analytics signature already used")
 
 
 # --------------------------------------------------------------- ingest ----
-def _enforce_ingest_budget(rows: int) -> None:
+def _enforce_ingest_budget(rows: int, request: Optional[Request] = None) -> None:
     """Refuse a caller reporting more than any honest client would.
 
     Applied to every ingest endpoint and to every caller, which the platform's
@@ -121,9 +143,17 @@ def _enforce_ingest_budget(rows: int) -> None:
     Charged in rows, not requests: one request may carry two hundred
     interactions or a single page view, and only one of those is expensive.
     """
+    from analytics.device import request_ip
     from analytics.ingest_limit import LIMITER
 
-    allowed, retry_after = LIMITER.check(context.get_user_sub(), rows)
+    nbytes = 0
+    ip = None
+    if request is not None:
+        nbytes = int(getattr(request.state, "analytics_body_bytes", 0) or 0)
+        ip = request_ip(request)
+    allowed, retry_after = LIMITER.check(
+        context.get_user_sub(), rows, nbytes, ip=ip, guest=context.is_guest()
+    )
     if allowed:
         return
     RECORDER.stats.dropped_rate_limited += rows
@@ -131,8 +161,38 @@ def _enforce_ingest_budget(rows: int) -> None:
         detail=(
             "Too much activity reported at once. This limit is far above what "
             f"a browser sends; try again in {retry_after}s."
-        )
+        ),
+        retry_after=retry_after,
     )
+
+
+async def _tracking_allowed() -> bool:
+    """Whether this caller has agreed to analytics, right now.
+
+    The browser's tracking streams — page views and other client events, the
+    device a session runs on, clicks, page speed — are recorded only for a
+    person who said yes. Under opt-in that means an explicit yes; under
+    opt-out, no refusal. Before this, consent only decided whether a name was
+    attached: everybody's visits were collected and linked from the first
+    page. A current UI sends nothing before the answer; this is the server's
+    half, for every client that does not ask.
+
+    Fails closed: a consent lookup that errors means "no".
+    """
+    sub = context.get_user_sub()
+    if not sub:
+        return False
+    try:
+        return sub in await CONSENT.allowed_for({sub})
+    except Exception:
+        logger.debug("analytics.tracking_consent_lookup_failed", exc_info=True)
+        return False
+
+
+def _not_tracked() -> Dict[str, Any]:
+    """The answer for a batch dropped for want of consent. Same shape as a
+    discarded batch, so an older client carries on without retrying."""
+    return {**ActivityIngestResponse(accepted=0, discarded=True).model_dump(), "consent": False}
 
 
 
@@ -148,12 +208,21 @@ async def ingest_events(request: Request, body: ActivityEventBatch):
     identity is ephemeral by construction. What a client may *not* do is name
     the user — that comes from the token, via the request context.
     """
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
+    if not await _tracking_allowed():
+        return _not_tracked()
 
     now = datetime.now(timezone.utc)
+    accepted = 0
     for event in body.events:
+        # FoodChat's own facts. Only its signed channel may report them; a
+        # browser saying "a plan was generated" was how conversations and
+        # plans could be invented.
+        if event.type in SERVER_OWNED_EVENT_TYPES:
+            continue
+        accepted += 1
         occurred_at = event.occurred_at or now
         if occurred_at.tzinfo is None:
             occurred_at = occurred_at.replace(tzinfo=timezone.utc)
@@ -172,7 +241,7 @@ async def ingest_events(request: Request, body: ActivityEventBatch):
             capability="client_events",
             inherit_route=False,
         )
-    return ActivityIngestResponse(accepted=len(body.events)).model_dump()
+    return ActivityIngestResponse(accepted=accepted).model_dump()
 
 
 @router.post(
@@ -186,7 +255,7 @@ async def submit_platform_feedback(request: Request, body: PlatformFeedbackReque
     This is what the floating satisfaction widget has needed since it shipped:
     it has been logging ratings to the browser console and discarding them.
     """
-    _enforce_ingest_budget(1)
+    _enforce_ingest_budget(1, request)
     RECORDER.record_feedback(
         app=body.app,
         target_type=body.target_type,
@@ -213,25 +282,27 @@ async def ingest_client_session(request: Request, body: ClientSessionIn):
     the body, on purpose. A client that could state its own browser could also
     misstate it, and every device report groups by the parsed result — so a
     page that lied would not merely mislabel itself, it would invent a bucket.
-    The address never leaves this function intact: the recorder stores a
-    network prefix and nothing finer.
+    The address is the gateway's own reading of it (not a header this module
+    trusts on its own), and is kept only as a network prefix unless the
+    deployment says otherwise — see `analytics.device.ip_mode`. Nothing is
+    recorded for a caller who has not agreed to analytics.
     """
-    _enforce_ingest_budget(1)
+    _enforce_ingest_budget(1, request)
     if not RECORDER.enabled:
         return {"accepted": False, "collecting": False}
+    if not await _tracking_allowed():
+        return {"accepted": False, "collecting": True, "consent": False}
 
-    from analytics.device import client_ip, country_from_headers, country_from_ip
+    from analytics.device import country_from_headers, country_from_ip, request_ip
 
+    address = request_ip(request)
     RECORDER.record_client_session(
         session_id=body.session_id,
         user_agent=request.headers.get("user-agent"),
-        ip=client_ip(request.scope, request.headers),
-        # The ingress's answer first — it saw the connection. The local
-        # database only for clusters whose ingress stamps nothing.
-        country=(
-            country_from_headers(request.headers)
-            or country_from_ip(client_ip(request.scope, request.headers))
-        ),
+        ip=address,
+        # A header only if the deployment names one its ingress sets; the
+        # local database only for clusters whose ingress stamps nothing.
+        country=(country_from_headers(request.headers) or country_from_ip(address)),
         app=body.app,
         release=body.release,
         screen_w=body.screen_w,
@@ -259,7 +330,7 @@ async def ingest_client_errors(request: Request, body: ClientErrorBatch):
     not signed in is a whole class of fault — the sign-up page, the first
     load — and refusing those reports would hide exactly that class.
     """
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
 
@@ -301,9 +372,11 @@ async def ingest_client_errors(request: Request, body: ClientErrorBatch):
 @render()
 async def ingest_interactions(request: Request, body: InteractionBatch):
     """Record clicks, rage clicks, dead clicks and scroll depth."""
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
+    if not await _tracking_allowed():
+        return _not_tracked()
 
     for event in body.events:
         RECORDER.record_interaction(
@@ -332,9 +405,11 @@ async def ingest_interactions(request: Request, body: InteractionBatch):
 @render()
 async def ingest_vitals(request: Request, body: WebVitalBatch):
     """Record how fast pages felt, as the browser measured it."""
-    _enforce_ingest_budget(len(body.events))
+    _enforce_ingest_budget(len(body.events), request)
     if not RECORDER.enabled:
         return ActivityIngestResponse(accepted=0, discarded=True).model_dump()
+    if not await _tracking_allowed():
+        return _not_tracked()
 
     for event in body.events:
         RECORDER.record_web_vital(
@@ -359,8 +434,13 @@ async def ingest_service_events(request: Request):
     never held — FoodChat knows a plan was generated, and only the gateway can
     say for whom.
     """
+    # Bounded by the route before this line runs, and verified before it is
+    # parsed: an unsigned caller gets no further than reading at most
+    # `ANALYTICS_INTERNAL_MAX_BYTES`.
     raw = await request.body()
-    _verify_service_signature(raw, request.headers.get(_SIGNATURE_HEADER, ""))
+    _verify_service_signature(
+        raw, request.headers.get(_SIGNATURE_HEADER, ""), single_use=True
+    )
 
     import json
 
@@ -382,6 +462,16 @@ async def ingest_service_events(request: Request):
         if not isinstance(event, dict) or not event.get("type"):
             continue
         kind = str(event.get("kind") or "event")
+        # A service reports in its own namespaces. Never the platform's own
+        # audit (`expert.*`, `admin.*`) or request rows, which the signed
+        # channel's trust in a body-supplied identity would let it forge.
+        if kind == "event" and not internal_type_allowed(str(event["type"])):
+            RECORDER.stats.dropped_disabled += 1
+            logger.info(
+                "analytics.internal_type_refused",
+                extra={"type": str(event["type"])[:64]},
+            )
+            continue
         app = str(event.get("app") or "platform")
         if app not in APPS:
             app = "platform"
@@ -439,10 +529,13 @@ async def ingest_service_events(request: Request):
                 identity=identity,
             )
         else:
+            props = event.get("props") or {}
+            if not isinstance(props, dict) or len(json.dumps(props, default=str)) > 8000:
+                props = {"truncated": True}
             RECORDER.record_event(
                 str(event["type"]),
                 app=app,
-                props=event.get("props") or {},
+                props=props,
                 route=event.get("route"),
                 capability="client_events",
                 identity=identity,
