@@ -1,12 +1,29 @@
+from urllib.parse import quote
+
+import asyncio
+import os
+import time
+from contextlib import asynccontextmanager
+
 import httpx
 import context
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 from main import config
-from exceptions import APIException
+from exceptions import APIException, ServiceUnavailableError
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _seg(value: Any) -> str:
+    """One path segment for an upstream URL, percent-encoded.
+
+    Every id a caller supplies goes through this before it is put into a
+    path (GW-5): unquoted, `abc?include_disabled=true` became a query string
+    on the upstream call and `..` walked up the upstream's routes.
+    """
+    return quote(str(value), safe="")
 
 # The verified token payload for the in-flight request.
 #
@@ -25,9 +42,17 @@ def _raise_for_upstream(response: httpx.Response) -> None:
     raise_for_status() used to surface every upstream 4xx as an opaque 500
     InternalError, hiding messages like "No profile found ... Profile the
     recipe first." from clients.
+
+    A 5xx (or a 401, which means RecipeWrangler refused this gateway, not the
+    user) gets the shared generic text instead: its body is RecipeWrangler's
+    internals, not something to show a browser (GW-14).
     """
     if response.status_code < 400:
         return
+    if response.status_code >= 500 or response.status_code == 401:
+        from backend.upstream import error_for
+
+        raise error_for("recipewrangler", response, label="RecipeWrangler")
     detail = ""
     code = None
     try:
@@ -53,6 +78,94 @@ def _raise_for_upstream(response: httpx.Response) -> None:
         code=code or "upstream/recipewrangler",
         extra={"title": "UpstreamError", "upstream_status": response.status_code},
     )
+
+
+#: Every member-facing call stays under the ingress's 120 s read timeout, so
+#: the gateway never keeps working on an answer nobody will read (GW-12).
+def _member_timeout() -> float:
+    try:
+        return float(os.getenv("RW_MEMBER_TIMEOUT_SECONDS", "110"))
+    except ValueError:
+        return 110.0
+
+
+#: Raise RW_MEMBER_TIMEOUT_SECONDS only together with the ingress's
+#: proxy-read-timeout for the same paths.
+MEMBER_CALL_TIMEOUT = _member_timeout()
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+class _SlowCallLimiter:
+    """Bounds the slow, model-backed RecipeWrangler calls (GW-12).
+
+    Live adaptations take 18-60 s and own-recipe adaptation up to minutes;
+    with one shared pool of 15 connections, one account holding 15 of them
+    made every recipe page, search and favourites load wait and fail. Slow
+    calls now get at most RW_SLOW_CALLS_TOTAL connections in all (the rest
+    stay free for fast reads) and at most RW_SLOW_CALLS_PER_USER per caller.
+
+    A counter on the single event loop, not an asyncio.Semaphore, so it is not
+    bound to whichever loop first touched it.
+    """
+
+    def __init__(self):
+        self.in_flight = 0
+        self.by_caller: Dict[str, int] = {}
+
+    @property
+    def total(self) -> int:
+        return _env_int("RW_SLOW_CALLS_TOTAL", 8)
+
+    @property
+    def per_caller(self) -> int:
+        return _env_int("RW_SLOW_CALLS_PER_USER", 3)
+
+    @asynccontextmanager
+    async def slot(self, caller: str, wait_seconds: float = 10.0):
+        from exceptions import RateLimitError
+
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            if self.by_caller.get(caller, 0) >= self.per_caller:
+                raise RateLimitError(
+                    detail="You already have recipe adaptations in progress. "
+                           "Please wait for them to finish.",
+                    retry_after=5,
+                )
+            if self.in_flight < self.total:
+                break
+            if time.monotonic() >= deadline:
+                raise ServiceUnavailableError(
+                    detail="Recipe adaptation is busy right now. Please try again in a moment.",
+                    retry_after=5,
+                )
+            await asyncio.sleep(0.1)
+        self.in_flight += 1
+        self.by_caller[caller] = self.by_caller.get(caller, 0) + 1
+        try:
+            yield
+        finally:
+            self.in_flight -= 1
+            remaining = self.by_caller.get(caller, 1) - 1
+            if remaining > 0:
+                self.by_caller[caller] = remaining
+            else:
+                self.by_caller.pop(caller, None)
+
+
+_SLOW_CALLS = _SlowCallLimiter()
+
+
+def _caller_key() -> str:
+    payload = CURRENT_TOKEN_PAYLOAD.get() or {}
+    return str(payload.get("sub") or "anonymous")
 
 
 class RecipeWrangler:
@@ -119,7 +232,7 @@ class RecipeWrangler:
         return headers
 
     @classmethod
-    async def _request(cls, method: str, endpoint: str, **kwargs) -> httpx.Response:
+    async def _request(cls, method: str, endpoint: str, *, slow: bool = False, **kwargs) -> httpx.Response:
         if cls._client is None:
             raise RuntimeError(
                 "RecipeWrangler client not initialized. Call get_client() first."
@@ -127,19 +240,44 @@ class RecipeWrangler:
         # Forward who is asking. RecipeWrangler authenticates nobody; it
         # trusts this service to have done so. The correlation id rides along
         # so RecipeWrangler's log lines for this call carry the same id as ours.
-        forwarded = {**cls.identity_headers(CURRENT_TOKEN_PAYLOAD.get()),
-                     **context.outbound_headers()}
+        #
+        # Identity is built here and only here, from the verified token: an
+        # identity header name in `headers=` from anywhere else is dropped, and
+        # the token's values always win (RW-2). With
+        # RECIPEWRANGLER_ASSERTION_SECRET set, the same identity also goes out
+        # signed in X-WiseFood-Identity (GW-7).
+        import identity_assertion
+
+        forwarded = {
+            **identity_assertion.without_identity(kwargs.get('headers')),
+            **context.outbound_headers(),
+            **cls.identity_headers(CURRENT_TOKEN_PAYLOAD.get()),
+            **identity_assertion.header_for(
+                "recipewrangler", "RECIPEWRANGLER_ASSERTION_SECRET"
+            ),
+        }
         if forwarded:
-            kwargs['headers'] = {**forwarded, **(kwargs.get('headers') or {})}
+            kwargs['headers'] = forwarded
+        else:
+            kwargs.pop('headers', None)
 
         try:
-            response = await cls._client.request(method, endpoint, **kwargs)
+            if slow:
+                async with _SLOW_CALLS.slot(_caller_key()):
+                    response = await cls._client.request(method, endpoint, **kwargs)
+            else:
+                response = await cls._client.request(method, endpoint, **kwargs)
         except httpx.TimeoutException as exc:
             raise APIException(
                 status_code=504,
-                detail=f"RecipeWrangler timed out on {method} {endpoint}",
+                detail="RecipeWrangler did not answer in time.",
                 code="upstream/timeout",
                 extra={"title": "UpstreamTimeout"},
+            ) from exc
+        except httpx.RequestError as exc:
+            # A refused or reset connection is "unavailable", not a 500.
+            raise ServiceUnavailableError(
+                detail="RecipeWrangler is unavailable right now.", retry_after=5
             ) from exc
         _raise_for_upstream(response)
         return response
@@ -189,7 +327,7 @@ class RecipeWrangler:
 
     @classmethod
     async def source_import_run(cls, run_id: str):
-        return await cls.get(f"/api/v1/ingest/source/runs/{run_id}")
+        return await cls.get(f"/api/v1/ingest/source/runs/{_seg(run_id)}")
 
     @classmethod
     async def ingest_sources(cls):
@@ -217,7 +355,7 @@ class RecipeWrangler:
         if include_disabled:
             params["include_disabled"] = True
         return await cls.get(
-            f"/api/v1/recipes/{recipe_id}",
+            f"/api/v1/recipes/{_seg(recipe_id)}",
             params=params or None,
         )
 
@@ -325,6 +463,7 @@ class RecipeWrangler:
         persist_trace: bool = False,
         parse_only: bool = False,
         annotate: bool = True,
+        recipe_id: Optional[str] = None,
     ):
         """Run parsing + profiling pipeline on raw recipe text.
 
@@ -340,7 +479,9 @@ class RecipeWrangler:
         }
         if region is not None:
             payload["region"] = region
-        return await cls.post("/api/v1/recipes/profile", json=payload)
+        if persist_trace and recipe_id:
+            payload["recipe_id"] = recipe_id
+        return await cls.post("/api/v1/recipes/profile", json=payload, slow=True)
 
     @classmethod
     async def scale_recipe(
@@ -439,7 +580,7 @@ class RecipeWrangler:
     @classmethod
     async def catalog_get_recipe(cls, recipe_id: str):
         """Fetch one recipe document from the catalog index."""
-        return await cls.get(f"/api/v2/recipes/{recipe_id}")
+        return await cls.get(f"/api/v2/recipes/{_seg(recipe_id)}")
 
     @classmethod
     async def create_recipe(cls, payload: Dict[str, Any]):
@@ -449,20 +590,20 @@ class RecipeWrangler:
     @classmethod
     async def update_recipe(cls, recipe_id: str, payload: Dict[str, Any]):
         """Patch mutable recipe fields on an existing recipe."""
-        return await cls.patch(f"/api/v1/recipes/{recipe_id}", json=payload)
+        return await cls.patch(f"/api/v1/recipes/{_seg(recipe_id)}", json=payload)
 
     @classmethod
     async def disable_recipe(cls, recipe_id: str, reason: Optional[str] = None):
         """Disable (soft-delete) a single recipe."""
         return await cls.post(
-            f"/api/v1/recipes/{recipe_id}/disable",
+            f"/api/v1/recipes/{_seg(recipe_id)}/disable",
             json={"reason": reason},
         )
 
     @classmethod
     async def enable_recipe(cls, recipe_id: str):
         """Re-enable a previously disabled recipe."""
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/enable", json={})
+        return await cls.post(f"/api/v1/recipes/{_seg(recipe_id)}/enable", json={})
 
     @classmethod
     async def bulk_disable_recipes(cls, recipe_ids: list[str], reason: Optional[str] = None):
@@ -501,7 +642,10 @@ class RecipeWrangler:
             "ingredient": ingredient,
             "region": region,
         }
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/substitute", json=payload)
+        return await cls.post(
+            f"/api/v1/recipes/{_seg(recipe_id)}/substitute", json=payload, slow=True,
+            timeout=MEMBER_CALL_TIMEOUT,
+        )
 
     @classmethod
     async def adapt_suggestions(
@@ -522,9 +666,10 @@ class RecipeWrangler:
             "goal_nutrients": goal_nutrients or [],
         }
         return await cls.post(
-            f"/api/v1/recipes/{recipe_id}/adapt/suggestions",
+            f"/api/v1/recipes/{_seg(recipe_id)}/adapt/suggestions",
             json=payload,
-            timeout=120.0,  # candidate search + optional LLM judge can be slow
+            timeout=MEMBER_CALL_TIMEOUT,  # candidate search + optional LLM judge can be slow
+            slow=True,
         )
 
     @classmethod
@@ -546,9 +691,10 @@ class RecipeWrangler:
             },
         }
         return await cls.post(
-            f"/api/v1/recipes/{recipe_id}/adapt/simulate",
+            f"/api/v1/recipes/{_seg(recipe_id)}/adapt/simulate",
             json=payload,
-            timeout=120.0,
+            timeout=MEMBER_CALL_TIMEOUT,
+            slow=True,
         )
 
     @classmethod
@@ -577,21 +723,25 @@ class RecipeWrangler:
         if time and time != "any":
             params["time"] = time
         return await cls.get(
-            f"/api/v1/recipes/{recipe_id}/adaptations",
+            f"/api/v1/recipes/{_seg(recipe_id)}/adaptations",
             params=params,
-            timeout=120.0,  # a live nutrition run takes 18-60 s
+            timeout=MEMBER_CALL_TIMEOUT,  # a live nutrition run takes 18-60 s
+            slow=True,
         )
 
     @classmethod
     async def adapt_analysed(cls, payload: Dict[str, Any]):
         """The adaptation of a member's own recipe from its /profile response; computed in the request, nothing saved."""
-        return await cls.post("/api/v1/recipes/adapt", json=payload, timeout=180.0)
+        return await cls.post("/api/v1/recipes/adapt", json=payload, timeout=MEMBER_CALL_TIMEOUT, slow=True)
 
     @classmethod
     async def simulation_options(cls, recipe_id: str, region: str):
         """/simulate start: the recipe's lines with flags and the baseline numbers."""
         # the first call after a backend restart loads the food data (30-60 s on a cold cache)
-        return await cls.get(f"/api/v1/recipes/{recipe_id}/simulate", params={"region": region}, timeout=180.0)
+        return await cls.get(
+            f"/api/v1/recipes/{_seg(recipe_id)}/simulate", params={"region": region},
+            timeout=MEMBER_CALL_TIMEOUT, slow=True,
+        )
 
     @classmethod
     async def simulation_foods(
@@ -612,16 +762,27 @@ class RecipeWrangler:
             params["allergens"] = list(allergens)
         if diet:
             params["diet"] = diet
-        return await cls.get(f"/api/v1/recipes/{recipe_id}/simulate/foods", params=params, timeout=180.0)
+        # Not a slow call: it runs as the member types and is a lookup once the
+        # food data is loaded. The timeout covers the cold start.
+        return await cls.get(
+            f"/api/v1/recipes/{_seg(recipe_id)}/simulate/foods", params=params,
+            timeout=MEMBER_CALL_TIMEOUT,
+        )
 
     @classmethod
     async def simulate(cls, recipe_id: str, payload: Dict[str, Any]):
         """Before and after a member's own edits, with cost verdict and allergen or diet warnings."""
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/simulate", json=payload, timeout=120.0)
+        return await cls.post(
+            f"/api/v1/recipes/{_seg(recipe_id)}/simulate", json=payload,
+            timeout=MEMBER_CALL_TIMEOUT, slow=True,
+        )
 
     @classmethod
     async def simulated_recipe(cls, recipe_id: str, payload: Dict[str, Any]):
         """The recipe card after a member's edits; the steps may be rewritten by a hosted model."""
-        return await cls.post(f"/api/v1/recipes/{recipe_id}/simulate/recipe", json=payload, timeout=120.0)
+        return await cls.post(
+            f"/api/v1/recipes/{_seg(recipe_id)}/simulate/recipe", json=payload,
+            timeout=MEMBER_CALL_TIMEOUT, slow=True,
+        )
 
 RECIPEWRANGLER = RecipeWrangler.get_client()

@@ -13,10 +13,29 @@ from reading the code:
   activity recorder in Phase 1 depends on it to learn which member a request
   acted on.
 """
+import base64
+import json
 import sys
 import types
 
 import pytest
+
+
+def _jwt(name: str) -> str:
+    """A JWT-shaped token: the middleware no longer introspects anything else."""
+    def seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{seg({'alg': 'RS256', 'kid': 'k1'})}.{seg({'name': name})}.c2ln"
+
+
+def _name(token: str) -> str:
+    middle = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(middle + "=" * (-len(middle) % 4)))["name"]
+
+
+T1 = _jwt("t1")
+BAD = _jwt("bad")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -36,10 +55,11 @@ def ctx_app(monkeypatch):
 
     def fake_get_user_by_token(token):
         calls["introspect"] += 1
-        if token == "bad":
+        name = _name(token)
+        if name == "bad":
             raise RuntimeError("token is not active")
         return {
-            "sub": f"sub-of-{token}",
+            "sub": f"sub-of-{name}",
             "preferred_username": "tester",
             "realm_access": {"roles": ["expert"]},
         }
@@ -65,8 +85,10 @@ def ctx_app(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
 
     import context
+    import tokencache
     from middleware import RequestContextMiddleware
 
+    tokencache.INTROSPECTION.clear()
     seen = {}
     app = FastAPI()
 
@@ -158,7 +180,7 @@ class TestIdentity:
 
     def test_bearer_token_populates_user_and_roles(self, ctx_app):
         with TestClient(ctx_app.app) as client:
-            client.get("/probe", headers={"Authorization": "Bearer t1"})
+            client.get("/probe", headers={"Authorization": f"Bearer {T1}"})
         assert ctx_app.seen["inside"]["user_id"] == "sub-of-t1"
         assert ctx_app.seen["inside"]["roles"] == ["expert"]
 
@@ -166,13 +188,13 @@ class TestIdentity:
         """Introspection is a blocking network call; it used to run per request."""
         with TestClient(ctx_app.app) as client:
             for _ in range(3):
-                client.get("/probe", headers={"Authorization": "Bearer t1"})
+                client.get("/probe", headers={"Authorization": f"Bearer {T1}"})
         assert ctx_app.calls["introspect"] == 1
 
     def test_failed_introspection_is_anonymous_not_an_error(self, ctx_app):
         """Authorization is the routes' job. This layer must never reject."""
         with TestClient(ctx_app.app) as client:
-            response = client.get("/probe", headers={"Authorization": "Bearer bad"})
+            response = client.get("/probe", headers={"Authorization": f"Bearer {BAD}"})
         assert response.status_code == 200
         assert ctx_app.seen["inside"]["user_id"] is None
 
@@ -215,7 +237,7 @@ class TestPropagation:
 
     def test_context_does_not_leak_between_requests(self, ctx_app):
         with TestClient(ctx_app.app) as client:
-            client.get("/probe", headers={"Authorization": "Bearer t1"})
+            client.get("/probe", headers={"Authorization": f"Bearer {T1}"})
             client.get("/probe")
         assert ctx_app.seen["inside"]["user_id"] is None
         # `set_member_id` on the previous request must not survive into this one.

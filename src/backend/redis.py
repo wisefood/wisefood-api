@@ -22,6 +22,8 @@ class RedisClient:
             db=2,
             decode_responses=True,
             max_connections=10,
+            socket_timeout=config.settings.get("REDIS_SOCKET_TIMEOUT", 1.0),
+            socket_connect_timeout=config.settings.get("REDIS_CONNECT_TIMEOUT", 1.0),
         )
         logging.info("Initialized Redis connection pool")
         return cls._pool
@@ -108,6 +110,8 @@ class ImageCache:
             db=config.settings["IMAGE_CACHE_REDIS_DB"],
             decode_responses=False,
             max_connections=10,
+            socket_timeout=config.settings.get("REDIS_SOCKET_TIMEOUT", 1.0),
+            socket_connect_timeout=config.settings.get("REDIS_CONNECT_TIMEOUT", 1.0),
         )
         logger.info(
             "Initialized image cache Redis pool (db=%s)",

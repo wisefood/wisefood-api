@@ -73,7 +73,7 @@ class TestIdentityHeaders:
         assert headers["X-User-Name"] == "dr.expert"
         assert "expert" in headers["X-User-Roles"].split(",")
 
-    def test_roles_come_from_both_realm_and_client(self, rw_backend):
+    def test_roles_come_from_the_realm_and_this_apis_own_client(self, rw_backend):
         """Resolved exactly as this service resolves them for its own routes.
 
         Its recipewrangler routes are guarded with `auth("admin,expert")`. If
@@ -84,10 +84,21 @@ class TestIdentityHeaders:
             {
                 "sub": "abc-123",
                 "realm_access": {"roles": ["offline_access"]},
-                "resource_access": {"wisefood": {"roles": ["admin"]}},
+                "resource_access": {"wisefood-api": {"roles": ["admin"]}},
             }
         )
         assert "admin" in headers["X-User-Roles"].split(",")
+
+    def test_another_applications_admin_role_is_not_ours(self, rw_backend):
+        """GW-6: a client role on some other app in the realm used to count."""
+        headers = rw_backend.RECIPEWRANGLER.identity_headers(
+            {
+                "sub": "abc-123",
+                "realm_access": {"roles": ["offline_access"]},
+                "resource_access": {"minio": {"roles": ["admin"]}, "account": {"roles": ["manage-account"]}},
+            }
+        )
+        assert "admin" not in headers["X-User-Roles"].split(",")
 
     def test_a_member_token_carries_no_privileged_role(self, rw_backend):
         headers = rw_backend.RECIPEWRANGLER.identity_headers(

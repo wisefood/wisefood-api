@@ -74,7 +74,12 @@ def raise_keycloak_error(func):
                     detail="Invalid user credentials",
                 ) from e
             else:
-                raise InternalException(detail=detail_message) from e
+                # Keycloak's own text for a server or connection failure names
+                # internals (URLs, realms, stack fragments). It is in the log
+                # line above; the caller gets a plain sentence (GW-14).
+                raise InternalException(
+                    detail="The sign-in service could not complete the request."
+                ) from e
 
     return wrapper
 
@@ -165,6 +170,42 @@ def current_token(request: Request) -> Optional[str]:
     return None
 
 
+def _resolved(request: Request):
+    """(status, payload) the request-context middleware resolved, or None.
+
+    The middleware introspects each token once, off the event loop, and keeps
+    the answer on the request. Reading it here is what keeps the identity
+    helpers below free of network calls: they are called from `async`
+    handlers, and a blocking Keycloak round trip there used to stall every
+    request in flight (GW-3). None only when no middleware ran (a script, a
+    unit test calling a helper directly); the helpers then introspect
+    themselves, as they always did.
+    """
+    scope = getattr(request, "scope", None) or {}
+    state = scope.get("state") or {}
+    status = state.get("wf_token_status")
+    if status is None:
+        return None
+    return status, state.get("wf_token_payload")
+
+
+def _payload_or_raise(request: Request, token: str) -> Dict:
+    resolved = _resolved(request)
+    if resolved is None:
+        return get_user_by_token(token)
+    status, payload = resolved
+    if status == "ok" and isinstance(payload, dict):
+        return payload
+    if status == "unavailable":
+        from exceptions import ServiceUnavailableError
+
+        raise ServiceUnavailableError(
+            detail="The sign-in service is not responding. Please try again shortly.",
+            retry_after=5,
+        )
+    raise AuthenticationError(detail="Token is invalid or expired")
+
+
 def current_user(request: Request) -> Optional[Dict]:
     """
     Resolves the current user from the access token in the request headers.
@@ -177,8 +218,26 @@ def current_user(request: Request) -> Optional[Dict]:
     """
     token = current_token(request)
     if token:
-        return get_user_by_token(token)
+        return _payload_or_raise(request, token)
     return None
+
+
+def _realm_roles(request: Request) -> Optional[list]:
+    """The caller's realm roles, or None for no valid token."""
+    token = current_token(request)
+    if not token:
+        return None
+    resolved = _resolved(request)
+    if resolved is not None:
+        status, payload = resolved
+        if status != "ok" or not isinstance(payload, dict):
+            return None
+    else:
+        try:
+            payload = introspect_token(token)
+        except AuthenticationError:
+            return None
+    return list((payload.get("realm_access") or {}).get("roles") or [])
 
 
 def is_admin(request: Request) -> bool:
@@ -190,14 +249,8 @@ def is_admin(request: Request) -> bool:
     Returns:
         bool: True if the user is an admin, otherwise False.
     """
-    token = current_token(request)
-    if token:
-        try:
-            introspect_admin_token(token)
-            return True
-        except (AuthenticationError, AuthorizationError):
-            return False
-    return False
+    return "admin" in (_realm_roles(request) or [])
+
 
 def is_guest(request: Request) -> bool:
     """
@@ -209,15 +262,7 @@ def is_guest(request: Request) -> bool:
     Returns:
         bool: True if the user is a guest, otherwise False.
     """
-    token = current_token(request)
-    if token:
-        try:
-            introspect_response = introspect_token(token)
-            roles = introspect_response.get("realm_access", {}).get("roles", [])
-            return "guest" in roles
-        except AuthenticationError:
-            return False
-    return False
+    return "guest" in (_realm_roles(request) or [])
 
 
 def is_agent(request: Request) -> bool:
@@ -229,18 +274,7 @@ def is_agent(request: Request) -> bool:
     Returns:
         bool: True if the user is an agent, otherwise False.
     """
-    token = current_token(request)
-    if token:
-        try:
-            introspect_response = introspect_token(token)
-            roles = introspect_response["realm_access"].get("roles", [])
-            if "agent" in roles:
-                return True
-            else:
-                return False
-        except AuthenticationError:
-            return False
-    return False
+    return "agent" in (_realm_roles(request) or [])
 
 
 def get_token(username, password):
@@ -292,7 +326,8 @@ def get_client_token(client_id, client_secret):
         realm_name=config.settings["KEYCLOAK_REALM"],
         client_id=client_id,
         client_secret_key=client_secret,
-        verify=False,
+        verify=bool(config.settings.get("KEYCLOAK_VERIFY_TLS", True)),
+        timeout=int(config.settings.get("KEYCLOAK_TIMEOUT_SECONDS", 10)),
     )
     try:
         caller.token(grant_type="client_credentials")

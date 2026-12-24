@@ -44,7 +44,8 @@ class KeycloakClientSingleton:
                 realm_name=config.settings["KEYCLOAK_REALM"],
                 client_id=config.settings["KEYCLOAK_CLIENT_ID"],
                 client_secret_key=config.settings["KEYCLOAK_CLIENT_SECRET"],
-                verify=False,
+                verify=bool(config.settings.get("KEYCLOAK_VERIFY_TLS", True)),
+                timeout=int(config.settings.get("KEYCLOAK_TIMEOUT_SECONDS", 10)),
             )
             admin = KeycloakAdmin(connection=connection)
             openid = connection.keycloak_openid

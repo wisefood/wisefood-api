@@ -54,7 +54,7 @@ def test_adapt_forwards_the_body(monkeypatch):
     body = {"goals": ["nutrition"], "region": "IE", "analysis": {"title": "x"}}
     asyncio.run(client.adapt_analysed(body))
     assert (seen["verb"], seen["endpoint"], seen["json"]) == ("POST", "/api/v1/recipes/adapt", body)
-    assert seen["kwargs"]["timeout"] >= 120
+    assert 100 <= seen["kwargs"]["timeout"] < 120  # long enough for a live run, inside the ingress's 120 s
 
 
 def test_foods_forwards_the_search_and_repeats_allergens(monkeypatch):
@@ -83,7 +83,7 @@ def test_options_waits_for_a_cold_start(monkeypatch):
     client, seen = _client(monkeypatch)
     asyncio.run(client.simulation_options("r1", "IE"))
     assert seen["endpoint"] == "/api/v1/recipes/r1/simulate" and seen["params"] == {"region": "IE"}
-    assert seen["kwargs"]["timeout"] >= 120
+    assert 100 <= seen["kwargs"]["timeout"] < 120  # long enough for a live run, inside the ingress's 120 s
 
 
 def test_a_simulate_refusal_keeps_its_code():

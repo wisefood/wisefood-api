@@ -5,13 +5,58 @@ Pydantic schemas for API request/response validation (no forward refs)
 - No `.model_rebuild()` calls needed
 """
 
+import json as _json
 from datetime import date as DateType, datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional
 
 from pydantic import EmailStr, BaseModel, Field, ConfigDict, field_validator, model_validator
 
 from allergens import ALLERGEN_FIELD_DESCRIPTION, normalize_allergen_names
+
+
+# ------- Input bounds (GW-11) -------
+#
+# Bodies that end up in a model prompt or in a database row are bounded here,
+# well above anything the UI sends: an unbounded string or list in such a body
+# was a way to send megabytes to a paid model within a guest's daily budget, or
+# to grow Postgres without limit.
+
+#: Stored free-form JSON (profile preferences, household metadata).
+JSON_SMALL_BYTES = 64 * 1024
+#: A saved adapted recipe: the card, its lines and the simulated nutrition.
+JSON_ADAPTED_RECIPE_BYTES = 512 * 1024
+#: The /recipes/profile response sent back for /recipes/adapt.
+JSON_ANALYSIS_BYTES = 1024 * 1024
+
+
+def _json_size(value: Any) -> int:
+    return len(_json.dumps(value, default=str, separators=(",", ":")))
+
+
+def _cap_json(value: Any, limit: int, what: str) -> Any:
+    if value is not None and _json_size(value) > limit:
+        raise ValueError(f"{what} is too large (at most {limit // 1024} KB)")
+    return value
+
+
+class _BoundedLists(BaseModel):
+    """Every list field: at most MAX_LIST_ITEMS entries, and every string in
+    it at most MAX_ITEM_CHARS characters."""
+
+    MAX_LIST_ITEMS: ClassVar[int] = 50
+    MAX_ITEM_CHARS: ClassVar[int] = 200
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _bounded_lists(cls, value):
+        if isinstance(value, list):
+            if len(value) > cls.MAX_LIST_ITEMS:
+                raise ValueError(f"at most {cls.MAX_LIST_ITEMS} entries")
+            for item in value:
+                if isinstance(item, str) and len(item) > cls.MAX_ITEM_CHARS:
+                    raise ValueError(f"entries are at most {cls.MAX_ITEM_CHARS} characters")
+        return value
 
 
 # ------- System Schemas -------
@@ -25,12 +70,12 @@ class SearchSchema(BaseModel):
     fields: Optional[List[str]] = Field(default=None, description="List of fields to aggregate for faceting")
 
 class LoginSchema(BaseModel):
-    username: str = Field(..., description="Username or email")
-    password: str = Field(..., description="Password")
+    username: str = Field(..., max_length=256, description="Username or email")
+    password: str = Field(..., max_length=1024, description="Password")
 
 class MTMSchema(BaseModel):
-    client_id: str = Field(..., description="Client ID")
-    client_secret: str = Field(..., description="Client Secret")
+    client_id: str = Field(..., max_length=128, description="Client ID")
+    client_secret: str = Field(..., max_length=1024, description="Client Secret")
 
 # ---------- Enums ----------
 class AgeGroupEnum(str, Enum):
@@ -100,7 +145,7 @@ class RecipeRegionEnum(str, Enum):
 
 
 # ---------- Household Member Profile Schemas ----------
-class HouseholdMemberProfileBase(BaseModel):
+class HouseholdMemberProfileBase(_BoundedLists):
     nutritional_preferences: Optional[Dict[str, Any]] = Field(default_factory=dict)
     dietary_groups: Optional[List[DietaryGroupEnum]] = Field(default_factory=list)
     allergies: Optional[List[str]] = Field(
@@ -117,12 +162,17 @@ class HouseholdMemberProfileBase(BaseModel):
     def _canonical_allergies(cls, value: Optional[List[str]]) -> Optional[List[str]]:
         return normalize_allergen_names(value)
 
+    @field_validator("nutritional_preferences", "properties", mode="after")
+    @classmethod
+    def _small_json(cls, value):
+        return _cap_json(value, JSON_SMALL_BYTES, "this field")
+
 
 class HouseholdMemberProfileCreate(HouseholdMemberProfileBase):
     pass
 
 
-class HouseholdMemberProfileUpdate(BaseModel):
+class HouseholdMemberProfileUpdate(_BoundedLists):
     nutritional_preferences: Optional[Dict[str, Any]] = None
     dietary_groups: Optional[List[DietaryGroupEnum]] = None
     allergies: Optional[List[str]] = Field(default=None, description=ALLERGEN_FIELD_DESCRIPTION)
@@ -132,6 +182,11 @@ class HouseholdMemberProfileUpdate(BaseModel):
     @classmethod
     def _canonical_allergies(cls, value: Optional[List[str]]) -> Optional[List[str]]:
         return normalize_allergen_names(value)
+
+    @field_validator("nutritional_preferences", "properties", mode="after")
+    @classmethod
+    def _small_json(cls, value):
+        return _cap_json(value, JSON_SMALL_BYTES, "this field")
 
 
 class HouseholdMemberProfileResponse(HouseholdMemberProfileBase):
@@ -234,6 +289,11 @@ class MemberAdaptedRecipeStoreRequest(BaseModel):
                     "applied, applied-suggestion metadata, simulated nutrition",
     )
 
+    @field_validator("payload", mode="after")
+    @classmethod
+    def _bounded_payload(cls, value):
+        return _cap_json(value, JSON_ADAPTED_RECIPE_BYTES, "payload")
+
 
 class MemberAdaptedRecipeResponse(BaseModel):
     recipe_id: str = Field(..., min_length=1, max_length=128, description="Original opaque RecipeWrangler recipe id")
@@ -316,14 +376,25 @@ class HouseholdCreate(HouseholdBase):
     )
     members: Optional[List[HouseholdMemberCreate]] = Field(
         default_factory=list,
+        max_length=50,
         description="Initial household members to create",
     )
+
+    @field_validator("metadata", mode="after")
+    @classmethod
+    def _small_metadata(cls, value):
+        return _cap_json(value, JSON_SMALL_BYTES, "metadata")
 
 
 class HouseholdUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     region: Optional[str] = Field(None, max_length=100)
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("metadata", mode="after")
+    @classmethod
+    def _small_metadata(cls, value):
+        return _cap_json(value, JSON_SMALL_BYTES, "metadata")
 
 
 class HouseholdResponse(HouseholdBase):
@@ -345,24 +416,34 @@ class HouseholdDetailResponse(HouseholdResponse):
 # ---------- FoodScholar Schemas ----------
 
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1, description="User message to send to Food Scholar")
+    message: str = Field(..., min_length=1, max_length=4000, description="User message to send to Food Scholar")
 
 
 class SummarizeRequest(BaseModel):
-    query: str = Field(..., min_length=1, description="Search query string")
-    results: List[Dict[str, Any]] = Field(..., description="List of search result items")
-    user_id: Optional[str] = Field(None, description="User ID for context")
-    language: Optional[str] = Field("en", description="Language code for the summary")
-    expertise_level: Optional[str] = Field("general", description="Expertise level of the user")
+    query: str = Field(..., min_length=1, max_length=1000, description="Search query string")
+    results: List[Dict[str, Any]] = Field(
+        ..., max_length=25, description="List of search result items (the UI sends one page, 6)"
+    )
+    user_id: Optional[str] = Field(None, max_length=128, description="User ID for context")
+    language: Optional[str] = Field("en", max_length=16, description="Language code for the summary")
+    expertise_level: Optional[str] = Field("general", max_length=32, description="Expertise level of the user")
+
+    @field_validator("results", mode="after")
+    @classmethod
+    def _bounded_results(cls, value):
+        # Every item is summarised by a model: 25 abstracts, not 25 books.
+        for item in value:
+            _cap_json(item, 32 * 1024, "a result item")
+        return _cap_json(value, 256 * 1024, "results")
 
 class ArticleInput(BaseModel):
     """Input model for article enrichment."""
 
-    urn: str = Field(description="Article URN (unique identifier)")
-    title: str = Field(description="Article title")
-    abstract: str = Field(description="Article abstract text")
+    urn: str = Field(max_length=512, description="Article URN (unique identifier)")
+    title: str = Field(max_length=2000, description="Article title")
+    abstract: str = Field(max_length=20000, description="Article abstract text")
     authors: Optional[str] = Field(
-        default=None, description="Comma-separated list of authors"
+        default=None, max_length=5000, description="Comma-separated list of authors"
     )
 
 
@@ -768,7 +849,7 @@ class RecipeScaleRequest(BaseModel):
 
 class RecipeProfileRequest(BaseModel):
     """Request payload for recipe profiling endpoint"""
-    raw_recipe: str = Field(..., min_length=1, description="Unstructured recipe text to analyze")
+    raw_recipe: str = Field(..., min_length=1, max_length=20000, description="Unstructured recipe text to analyze")
     region: Optional[str] = Field(
         default=None,
         min_length=2,
@@ -777,7 +858,19 @@ class RecipeProfileRequest(BaseModel):
     )
     persist_trace: bool = Field(
         default=False,
-        description="Whether to persist profiling trace/debug information upstream",
+        description=(
+            "Admin/expert only, with recipe_id: save the result over that "
+            "catalogue recipe's stored profile. Ignored for anyone else."
+        ),
+    )
+    recipe_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Admin/expert only: the catalogue recipe persist_trace saves over. "
+            "RecipeWrangler saves nothing without it. Ignored for anyone else."
+        ),
     )
     parse_only: bool = Field(
         default=False,
@@ -830,9 +923,9 @@ class RecipeProfileResponse(BaseModel):
     model_config = ConfigDict(extra='allow')
 
 
-class RecipeSearchRequest(BaseModel):
+class RecipeSearchRequest(_BoundedLists):
     """Request payload for recipe search endpoint"""
-    question: str = Field(default="", description="Natural language recipe question")
+    question: str = Field(default="", max_length=2000, description="Natural language recipe question")
     exclude_allergens: List[str] = Field(
         default_factory=list,
         description="Allergens to exclude. " + ALLERGEN_FIELD_DESCRIPTION,
@@ -930,7 +1023,7 @@ class RecipeParamSearchSortEnum(str, Enum):
     time_desc = "time_desc"
 
 
-class RecipeParamSearchRequest(BaseModel):
+class RecipeParamSearchRequest(_BoundedLists):
     """Request payload for deterministic parameter-based recipe search endpoint"""
     include_ingredients: List[str] = Field(
         default_factory=list,
@@ -1020,7 +1113,7 @@ class RecipeParamSearchRequest(BaseModel):
         return normalize_allergen_names(value)
 
 
-class CatalogSearchRequest(BaseModel):
+class CatalogSearchRequest(_BoundedLists):
     """Request payload for the catalog search contract.
 
     Field-for-field identical to RecipeWrangler's `/api/v2/recipes/search`,
@@ -1032,8 +1125,12 @@ class CatalogSearchRequest(BaseModel):
     Unlike `/recipes/search` there is no LLM in the request path — `q` ranks,
     `fq` filters, and a bare noun cannot come back matching the whole corpus.
     """
+    # Filter queries are Lucene expressions and may OR many values together.
+    MAX_ITEM_CHARS: ClassVar[int] = 2000
+
     q: Optional[str] = Field(
         default=None,
+        max_length=2000,
         description="Free-text query. Ranks results; never filters them.",
     )
     fq: List[str] = Field(
@@ -1088,6 +1185,14 @@ class RecipeDisableByQueryRequest(RecipeParamSearchRequest):
     allow_unfiltered: bool = Field(
         default=False,
         description="Explicit opt-in for an unconstrained (whole-corpus) disable",
+    )
+    confirm: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Admins only, with allow_unfiltered: must be 'disable-every-recipe' "
+            "for RecipeWrangler to withdraw the whole corpus. Dropped for anyone else."
+        ),
     )
 
 
@@ -1283,7 +1388,7 @@ class RecipeUpdateResponse(BaseModel):
 
 class RecipeSubstituteRequest(BaseModel):
     """Request payload for substituting one ingredient in a recipe."""
-    ingredient: str = Field(..., min_length=1, description="Ingredient to substitute")
+    ingredient: str = Field(..., min_length=1, max_length=200, description="Ingredient to substitute")
     region: RecipeRegionEnum = Field(
         default=RecipeRegionEnum.IE,
         description="Nutrition region used to re-profile the modified recipe",
@@ -1347,8 +1452,8 @@ class RecipeAdaptSuggestionsResponse(BaseModel):
 
 class RecipeAdaptSwapInput(BaseModel):
     """One specific ingredient swap to simulate."""
-    original_ingredient: str = Field(..., min_length=1)
-    substitute_ingredient: str = Field(..., min_length=1)
+    original_ingredient: str = Field(..., min_length=1, max_length=200)
+    substitute_ingredient: str = Field(..., min_length=1, max_length=200)
     weight_g: Optional[float] = Field(
         default=None, gt=0,
         description="Override for the substitute weight; defaults to the original's weight",
@@ -1366,7 +1471,7 @@ AdaptationMode = Literal["nutrition", "sustainability", "combined", "cost", "nut
 MemberDiet = Literal["vegan", "vegetarian", "pescatarian"]
 
 
-class RecipeAdaptAnalysedRequest(BaseModel):
+class RecipeAdaptAnalysedRequest(_BoundedLists):
     """Adapt a recipe the catalogue does not hold (a member's own), from the
     unchanged response of POST /recipes/profile for the same region.
 
@@ -1391,17 +1496,22 @@ class RecipeAdaptAnalysedRequest(BaseModel):
             raise ValueError("send goals or mode, not both")
         return self
 
+    @field_validator("analysis", mode="after")
+    @classmethod
+    def _bounded_analysis(cls, value):
+        return _cap_json(value, JSON_ANALYSIS_BYTES, "analysis")
+
 
 class RecipeSimulationEdit(BaseModel):
     """One edit a member makes to a recipe line in /simulate."""
     model_config = ConfigDict(extra="forbid")
     position: int
     op: Literal["swap", "grams", "remove"]
-    candidate_id: Optional[str] = Field(default=None, description="For 'swap': a food from GET /simulate/foods.")
+    candidate_id: Optional[str] = Field(default=None, max_length=200, description="For 'swap': a food from GET /simulate/foods.")
     weight_g: Optional[float] = Field(default=None, ge=0, description="New grams; a swap keeps the old weight when omitted.")
 
 
-class RecipeSimulationRequest(BaseModel):
+class RecipeSimulationRequest(_BoundedLists):
     """A member's own edits to a recipe, for /simulate and /simulate/recipe. Nothing is saved."""
     model_config = ConfigDict(extra="forbid")
     region: RecipeRegionEnum
@@ -1439,13 +1549,14 @@ class FoodChatCreateSessionRequest(BaseModel):
     member_id: str = Field(..., description="Household member ID to create session for")
     cooking_for: Optional[List[str]] = Field(
         default=None,
+        max_length=50,
         description="Optional list of household member IDs the session is cooking for",
     )
 
 
 class FoodChatChatRequest(BaseModel):
     """Request payload for the unified FoodChat conversation endpoint."""
-    content: str = Field(..., min_length=1, description="Message content to send")
+    content: str = Field(..., min_length=1, max_length=4000, description="Message content to send")
     member_id: str = Field(
         ...,
         description="Household member ID that owns the FoodChat session",
@@ -1481,8 +1592,8 @@ class FoodChatMemoryDecisionRequest(BaseModel):
 class FoodChatComposePick(BaseModel):
     """One hand-picked recipe on the FoodChat manual-mode canvas."""
     meal_type: Literal["breakfast", "lunch", "dinner"]
-    recipe_id: str
-    title: Optional[str] = None
+    recipe_id: str = Field(..., min_length=1, max_length=128)
+    title: Optional[str] = Field(default=None, max_length=512)
     day: Optional[int] = Field(default=None, ge=1, le=7, description="Weekly plans only")
 
 
@@ -1494,6 +1605,7 @@ class FoodChatComposeRequest(BaseModel):
     )
     picks: List[FoodChatComposePick] = Field(
         ...,
+        max_length=50,
         description="Hand-picked recipes to pin before FoodChat fills the rest",
     )
     plan_type: Literal["daily", "weekly"] = Field(
@@ -1502,6 +1614,7 @@ class FoodChatComposeRequest(BaseModel):
     )
     message: Optional[str] = Field(
         default=None,
+        max_length=4000,
         description="Optional chat text sent alongside the picks",
     )
 
@@ -1516,6 +1629,11 @@ class FoodChatPlanParametersRequest(BaseModel):
         ...,
         description="Chosen values keyed by parameter (cooking_time, difficulty, goal)",
     )
+
+    @field_validator("values", mode="after")
+    @classmethod
+    def _small_values(cls, value):
+        return _cap_json(value, 16 * 1024, "values")
     plan_type: Optional[Literal["daily", "weekly"]] = Field(
         default=None,
         description=(
@@ -1533,6 +1651,7 @@ class FoodChatUpdateDinersRequest(BaseModel):
     )
     cooking_for: List[str] = Field(
         ...,
+        max_length=50,
         description="Household member IDs the session is cooking for",
     )
 
@@ -1633,6 +1752,11 @@ class FoodChatToolInvokeRequest(BaseModel):
             "Tools that name a session are checked against member_id"
         ),
     )
+
+    @field_validator("arguments", mode="after")
+    @classmethod
+    def _small_arguments(cls, value):
+        return _cap_json(value, JSON_SMALL_BYTES, "arguments")
 
 
 class FoodChatFeedbackRequest(BaseModel):
