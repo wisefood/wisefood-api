@@ -330,15 +330,25 @@ async def scale_recipe(payload: RecipeScaleRequest, request: Request):
 
 @router.post(
     "/recipes/profile",
-    dependencies=[Depends(auth()), Depends(guest_budget("search"))],
+    dependencies=[Depends(guest_budget("search"))],
 )
 @render()
-async def profile_recipe(payload: RecipeProfileRequest, request: Request):
+async def profile_recipe(
+    payload: RecipeProfileRequest,
+    request: Request,
+    user: dict = Depends(auth()),
+):
     """Run parsing + profiling pipeline on raw recipe text."""
+    # `persist_trace` makes RecipeWrangler write the result over the stored
+    # nutrition profile of whichever catalogue recipe's title matches the
+    # pasted text (RW-1). Console roles only; anybody else's value is ignored
+    # rather than refused, so a client that always sends it keeps working.
+    roles = {str(r).lower() for r in _extract_roles(user)}
+    persist_trace = bool(payload.persist_trace) and bool(_CONSOLE_ROLES & roles)
     return await RECIPEWRANGLER.profile_recipe(
         raw_recipe=payload.raw_recipe,
         region=payload.region,
-        persist_trace=payload.persist_trace,
+        persist_trace=persist_trace,
         parse_only=payload.parse_only,
         annotate=payload.annotate,
     )
@@ -509,7 +519,9 @@ async def recipe_simulation(recipe_id: str, payload: RecipeSimulationRequest, re
 
 @router.post(
     "/recipes/{recipe_id}/simulate/recipe",
-    dependencies=[Depends(auth()), Depends(guest_budget("simulate"))],
+    # Not the generous "simulate" budget: this one asks a hosted model to
+    # rewrite the steps, so it counts like a search (GW-4).
+    dependencies=[Depends(auth()), Depends(guest_budget("search"))],
 )
 @render()
 async def recipe_simulation_recipe(recipe_id: str, payload: RecipeSimulationRequest, request: Request):

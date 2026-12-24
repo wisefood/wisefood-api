@@ -340,7 +340,8 @@ async def submit_memory_decision(
 
 @router.post(
     "/sessions/{session_id}/compose",
-    dependencies=[Depends(auth())],
+    # A full plan generation: counted like a chat turn for guests (GW-4).
+    dependencies=[Depends(auth()), Depends(guest_budget("chat"))],
 )
 @render()
 async def compose_plan(
@@ -362,7 +363,7 @@ async def compose_plan(
 
 @router.post(
     "/sessions/{session_id}/plan-parameters",
-    dependencies=[Depends(auth())],
+    dependencies=[Depends(auth()), Depends(guest_budget("chat"))],
 )
 @render()
 async def apply_plan_parameters(
@@ -537,7 +538,10 @@ async def remove_facet(
     )
 
 
-@router.post("/sessions/{session_id}/replan", dependencies=[Depends(auth())])
+@router.post(
+    "/sessions/{session_id}/replan",
+    dependencies=[Depends(auth()), Depends(guest_budget("chat"))],
+)
 @render()
 async def replan(request: Request, session_id: str, payload: FoodChatReplanRequest):
     """Re-plan from the standing state — what a facet removal or pantry edit
@@ -586,7 +590,10 @@ async def list_tools(request: Request):
     return await FOODCHAT.list_tools()
 
 
-@router.post("/tools/{tool_name}", dependencies=[Depends(auth())])
+@router.post(
+    "/tools/{tool_name}",
+    dependencies=[Depends(auth()), Depends(guest_budget("chat"))],
+)
 @render()
 async def invoke_tool(
     request: Request, tool_name: str, payload: FoodChatToolInvokeRequest,

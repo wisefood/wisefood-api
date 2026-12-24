@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter, Query, Request, Depends
 from fastapi.responses import Response, StreamingResponse
 import httpx
@@ -32,7 +34,7 @@ from backend.foodscholar import FOODSCHOLAR
 from budget import deny_guests, guest_budget
 from api.v1.households import HOUSEHOLD
 from api.v1.household_members import HOUSEHOLD_MEMBER
-from exceptions import AuthorizationError, ConflictError, InvalidError, NotFoundError
+from exceptions import AuthorizationError, ConflictError, DataError, InvalidError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -476,37 +478,72 @@ async def list_qa_questions(request: Request):
     return await FOODSCHOLAR.get_suggested_questions()
 
 
-@router.get("/qa/tips", dependencies=[Depends(auth())])
+def _supported_languages() -> List[str]:
+    raw = os.getenv("FOODSCHOLAR_LANGUAGES", "en,el,hu,sl")
+    return [code.strip().lower() for code in raw.split(",") if code.strip()]
+
+
+def _learn_language(language: Optional[str]) -> str:
+    """The language a generated tip or quiz is written in.
+
+    Validated against the languages the platform speaks (GW-4): it is part
+    of FoodScholar's cache key and goes into the prompt, so a free-text value
+    was both a way to force a fresh generation per call and a prompt
+    injection channel. An explicit value outside the set is a 422; the
+    browser's locale, used when none is given, falls back to English.
+    """
+    supported = _supported_languages()
+    if language:
+        primary = language.strip().lower().replace("_", "-").split("-", 1)[0]
+        if primary not in supported:
+            raise DataError(
+                detail=f"language must be one of: {', '.join(supported)}",
+                extra={"title": "RequestValidationError"},
+            )
+        return primary
+    locale = (context.get_locale() or "").lower().replace("_", "-").split("-", 1)[0]
+    return locale if locale in supported else "en"
+
+
+@router.get(
+    "/qa/tips",
+    dependencies=[Depends(auth()), Depends(guest_budget("learn"))],
+)
 @render()
 async def list_qa_tips(
     request: Request,
-    member_id: Optional[str] = None,
-    language: Optional[str] = None,
+    member_id: Optional[str] = Query(default=None, max_length=64),
+    language: Optional[str] = Query(default=None, max_length=16),
 ):
     # The tip is generated, so it is only in the reader's language if we say
     # which one. Falls back to the locale the browser already sends on every
     # request, so a caller that forgets the parameter still gets it right.
-    return await FOODSCHOLAR.get_tips(
-        member_id=member_id,
-        language=language or context.get_locale() or "en",
-    )
+    language = _learn_language(language)
+    # Personalised tips read that member's profile (likes, diet, allergens)
+    # through FoodScholar's service account: only for a member the caller
+    # may act for, as on every other member-scoped route.
+    if member_id:
+        await verify_member_access(request, member_id)
+    return await FOODSCHOLAR.get_tips(member_id=member_id, language=language)
 
 
-@router.get("/qa/quiz", dependencies=[Depends(auth())])
+@router.get(
+    "/qa/quiz",
+    dependencies=[Depends(auth()), Depends(guest_budget("learn"))],
+)
 @render()
 async def get_qa_quiz(
     request: Request,
-    member_id: Optional[str] = None,
-    language: Optional[str] = None,
+    member_id: Optional[str] = Query(default=None, max_length=64),
+    language: Optional[str] = Query(default=None, max_length=16),
     count: Optional[int] = Query(default=None, ge=1, le=5),
 ):
     # FoodScholar Learn's question of the day. Same contract as /qa/tips: the
     # quiz is generated, so it is only in the reader's language if we say so.
-    return await FOODSCHOLAR.get_quiz(
-        member_id=member_id,
-        language=language or context.get_locale() or "en",
-        count=count,
-    )
+    language = _learn_language(language)
+    if member_id:
+        await verify_member_access(request, member_id)
+    return await FOODSCHOLAR.get_quiz(member_id=member_id, language=language, count=count)
 
 
 @router.get("/guidelines/storage/{artifact_uuid}", dependencies=[Depends(auth())])
