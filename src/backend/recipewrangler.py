@@ -463,6 +463,7 @@ class RecipeWrangler:
         persist_trace: bool = False,
         parse_only: bool = False,
         annotate: bool = True,
+        recipe_id: Optional[str] = None,
     ):
         """Run parsing + profiling pipeline on raw recipe text.
 
@@ -478,6 +479,8 @@ class RecipeWrangler:
         }
         if region is not None:
             payload["region"] = region
+        if persist_trace and recipe_id:
+            payload["recipe_id"] = recipe_id
         return await cls.post("/api/v1/recipes/profile", json=payload, slow=True)
 
     @classmethod

@@ -858,7 +858,19 @@ class RecipeProfileRequest(BaseModel):
     )
     persist_trace: bool = Field(
         default=False,
-        description="Whether to persist profiling trace/debug information upstream",
+        description=(
+            "Admin/expert only, with recipe_id: save the result over that "
+            "catalogue recipe's stored profile. Ignored for anyone else."
+        ),
+    )
+    recipe_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Admin/expert only: the catalogue recipe persist_trace saves over. "
+            "RecipeWrangler saves nothing without it. Ignored for anyone else."
+        ),
     )
     parse_only: bool = Field(
         default=False,
@@ -1173,6 +1185,14 @@ class RecipeDisableByQueryRequest(RecipeParamSearchRequest):
     allow_unfiltered: bool = Field(
         default=False,
         description="Explicit opt-in for an unconstrained (whole-corpus) disable",
+    )
+    confirm: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Admins only, with allow_unfiltered: must be 'disable-every-recipe' "
+            "for RecipeWrangler to withdraw the whole corpus. Dropped for anyone else."
+        ),
     )
 
 
