@@ -49,6 +49,7 @@ async def test_erasure_rekeys_sessions_and_clears_what_relinks(monkeypatch):
     from erasure import anonymise_analytics
 
     user = f"u-{uuid.uuid4().hex[:8]}"
+    marker = f"h-{uuid.uuid4().hex[:12]}"
     session, untouched = _sid(), _sid()
     async with await _db() as db:
         for sql, params in (
@@ -59,8 +60,8 @@ async def test_erasure_rekeys_sessions_and_clears_what_relinks(monkeypatch):
             ("INSERT INTO analytics.event (app, event_type, client_session_id, request_id, props) "
              "VALUES ('platform','page.view',:s,'req-0','{}')", {"s": session}),
             ("INSERT INTO analytics.search_query (app, surface, user_id, client_session_id, request_id, raw_query, normalized_query, query_hash) "
-             "VALUES ('recipewrangler','recipes',:u,:s,'req-2','Coeliac','coeliac','h')",
-             {"u": user, "s": session}),
+             "VALUES ('recipewrangler','recipes',:u,:s,'req-2','Coeliac','coeliac',:h)",
+             {"u": user, "s": session, "h": marker}),
             ("INSERT INTO analytics.client_session (session_id, user_id, user_agent, ip_prefix) "
              "VALUES (:s, :u, 'UA', '81.4.127.66')", {"s": session, "u": user}),
             ("INSERT INTO analytics.ui_interaction (app, path, kind, client_session_id, page_path) "
@@ -82,7 +83,8 @@ async def test_erasure_rekeys_sessions_and_clears_what_relinks(monkeypatch):
             "SELECT DISTINCT client_session_id FROM analytics.event WHERE request_id IS NULL "
             "AND client_session_id LIKE 'erased-%' AND event_type='page.view' "
             "AND client_session_id IN (SELECT client_session_id FROM analytics.search_query "
-            "WHERE query_hash = 'h' AND normalized_query IS NULL AND raw_query IS NULL)"))).all()
+            "WHERE query_hash = :h AND normalized_query IS NULL AND raw_query IS NULL)"),
+            {"h": marker})).all()
         # One replacement, shared by the event, the pre-consent event and the search.
         assert len(rows) == 1
         new_id = rows[0][0]
