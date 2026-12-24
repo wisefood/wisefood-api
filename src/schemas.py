@@ -70,12 +70,12 @@ class SearchSchema(BaseModel):
     fields: Optional[List[str]] = Field(default=None, description="List of fields to aggregate for faceting")
 
 class LoginSchema(BaseModel):
-    username: str = Field(..., description="Username or email")
-    password: str = Field(..., description="Password")
+    username: str = Field(..., max_length=256, description="Username or email")
+    password: str = Field(..., max_length=1024, description="Password")
 
 class MTMSchema(BaseModel):
-    client_id: str = Field(..., description="Client ID")
-    client_secret: str = Field(..., description="Client Secret")
+    client_id: str = Field(..., max_length=128, description="Client ID")
+    client_secret: str = Field(..., max_length=1024, description="Client Secret")
 
 # ---------- Enums ----------
 class AgeGroupEnum(str, Enum):
