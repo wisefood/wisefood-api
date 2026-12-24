@@ -43,6 +43,8 @@ _DEFAULT_BUDGETS = {
     # Telemetry batches, not user actions: one batch carries up to 50 events,
     # so this is a ceiling on volume rather than on what a guest may do.
     "analytics": 300,
+    # Image preview links: one call signs a whole result page (up to 60).
+    "images": 300,
     "default": 40,
 }
 
