@@ -77,7 +77,11 @@ class FoodScholar:
         return cls._client
 
     @classmethod
-    def _headers(cls, supplied: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _headers(
+        cls,
+        supplied: Optional[Dict[str, str]] = None,
+        assert_as: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, str]:
         """Headers for a downstream call: the correlation id, plus the caller's.
 
         FoodScholar receives identity in the request body (`user_id`,
@@ -88,10 +92,18 @@ class FoodScholar:
         """
         import identity_assertion
 
+        if assert_as is not None:
+            # The gateway acting for a named subject with no token in flight
+            # (account erasure, the guest reaper).
+            asserted = identity_assertion.header_for_subject(
+                "foodscholar", "FOODSCHOLAR_ASSERTION_SECRET", **assert_as
+            )
+        else:
+            asserted = identity_assertion.header_for("foodscholar", "FOODSCHOLAR_ASSERTION_SECRET")
         return {
             **context.outbound_headers(),
             **identity_assertion.without_identity(supplied),
-            **identity_assertion.header_for("foodscholar", "FOODSCHOLAR_ASSERTION_SECRET"),
+            **asserted,
         }
 
     @classmethod
@@ -103,7 +115,9 @@ class FoodScholar:
         adds later.
         """
         client = cls._require_client()
-        kwargs["headers"] = cls._headers(kwargs.pop("headers", None))
+        kwargs["headers"] = cls._headers(
+            kwargs.pop("headers", None), assert_as=kwargs.pop("assert_as", None)
+        )
         try:
             response = await client.request(method, endpoint, **kwargs)
         except httpx.TimeoutException as exc:
@@ -152,6 +166,29 @@ class FoodScholar:
     @classmethod
     async def status(cls):
         return await cls.get("/")
+
+    @classmethod
+    async def erase_user(cls, user_id: str, member_id: Optional[str] = None):
+        """Erase FoodScholar's data for an account: questions, feedback,
+        chat sessions and thread memory (FoodScholar's DELETE
+        /privacy/users/{sub}). Signed as that user, for that member.
+
+        None when FoodScholar does not have the route yet (404): an older
+        FoodScholar keeps nothing this could erase beyond its own TTLs.
+        """
+        from backend.upstream import UpstreamHTTPError
+
+        params = {"member_id": member_id} if member_id else None
+        try:
+            return await cls.delete(
+                f"/api/v1/privacy/users/{_seg(user_id)}",
+                params=params,
+                assert_as={"sub": user_id, "roles": [], "member": member_id},
+            )
+        except UpstreamHTTPError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
 
     @classmethod
     async def get_user_sessions(cls, user_id: str):
