@@ -10,6 +10,7 @@ import context
 import logsys
 import logging
 from middleware import RequestContextMiddleware
+from bodylimit import BodySizeLimitMiddleware
 
 
 logger = logging.getLogger(__name__)
@@ -342,6 +343,12 @@ api = FastAPI(
     root_path=config.settings["CONTEXT_PATH"],
     lifespan=lifespan,
 )
+
+# Refuse oversized bodies before anything reads them. Added first, so it sits
+# innermost: its 413 still passes through CORS (the browser can read it) and
+# through the request-context middleware (it carries a request id). Nothing
+# outside it reads the body. See bodylimit.py.
+api.add_middleware(BodySizeLimitMiddleware)
 
 api.add_middleware(
     CORSMiddleware,
