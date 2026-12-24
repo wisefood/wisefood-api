@@ -1,10 +1,12 @@
+import hashlib
+
 from fastapi import APIRouter, Request, Depends
 from routers.generic import render
 from auth import auth
-from budget import ip_rate_limit
+from budget import global_rate_limit, ip_rate_limit
 from schemas import LoginSchema, MTMSchema
 import kutils
-from exceptions import AuthenticationError, AuthorizationError
+from exceptions import AuthenticationError, AuthorizationError, RateLimitError
 
 router = APIRouter(prefix="/api/v1/system", tags=["System Operations"])
 
@@ -32,14 +34,19 @@ async def info(request: Request):
     return {
         "service": "WiseFood Core API",
         "version": "0.0.1",
-        "docs": "/docs",
+        "docs": "/docs" if config.settings.get("API_DOCS_ENABLED") else None,
         "keycloak": config.settings["KEYCLOAK_EXT_URL"],
         "minio": config.settings["MINIO_EXT_URL_CONSOLE"],
         "maintenance": bool(values.get("platform.maintenance_mode", False)),
     }
 
 
-@router.get("/endpoints")
+@router.get(
+    "/endpoints",
+    # The full route map, admin and internal routes included: not for
+    # anonymous callers (GW-14).
+    dependencies=[Depends(auth("admin"))],
+)
 @render()
 def endpoints(request: Request):
     from main import api
@@ -58,13 +65,50 @@ def endpoints(request: Request):
     }
 
 
-@router.post("/login")
+_LOGIN_USERNAME_LIMIT = 10
+_LOGIN_USERNAME_WINDOW = 900
+
+
+@router.post(
+    "/login",
+    # Anonymous password grants were unthrottled: credential stuffing against
+    # Keycloak through the public API, around whatever the login page itself
+    # does (GW-8). Per client address here, per username below.
+    dependencies=[Depends(ip_rate_limit("login", limit=10, window_seconds=300))],
+)
 @render()
-def login(request: Request, creds: LoginSchema):
-    return kutils.get_token(username=creds.username, password=creds.password)
+async def login(request: Request, creds: LoginSchema):
+    import os
+    import time
+
+    from starlette.concurrency import run_in_threadpool
+
+    from budget import incr_counter
+
+    try:
+        per_user = int(os.getenv("RATE_LIMIT_LOGIN_USERNAME", _LOGIN_USERNAME_LIMIT))
+    except ValueError:
+        per_user = _LOGIN_USERNAME_LIMIT
+    username = (creds.username or "").strip().lower()
+    window = int(time.time()) // _LOGIN_USERNAME_WINDOW
+    key = "ratelimit:login_user:" + hashlib.sha256(username.encode("utf-8")).hexdigest()
+    if await incr_counter(f"{key}:{window}", _LOGIN_USERNAME_WINDOW) > per_user:
+        raise RateLimitError(
+            detail="Too many sign-in attempts for this account. Please try again later.",
+            retry_after=_LOGIN_USERNAME_WINDOW,
+        )
+    return await run_in_threadpool(
+        kutils.get_token, username=creds.username, password=creds.password
+    )
 
 
-@router.post("/mtm")
+@router.post(
+    "/mtm",
+    # Service logins. Not restricted to in-cluster callers: the client
+    # library authenticates through it from outside the cluster too. A rate
+    # limit at least stops a client secret being guessed through it (GW-8).
+    dependencies=[Depends(ip_rate_limit("mtm", limit=30, window_seconds=300))],
+)
 @render()
 def mtm_login(request: Request, creds: MTMSchema):
     return kutils.get_client_token(
@@ -74,7 +118,12 @@ def mtm_login(request: Request, creds: MTMSchema):
 
 @router.post(
     "/guest",
-    dependencies=[Depends(ip_rate_limit("guest_create", limit=5, window_seconds=3600))],
+    dependencies=[
+        Depends(ip_rate_limit("guest_create", limit=5, window_seconds=3600)),
+        # The guest pool is shared: honest per-IP limits alone still let a few
+        # dozen addresses fill it and lock everyone else out (GW-9).
+        Depends(global_rate_limit("guest_create_all", limit=30, window_seconds=60)),
+    ],
 )
 @render()
 async def guest_login(request: Request):

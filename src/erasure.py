@@ -25,8 +25,10 @@ What is deliberately NOT erased:
   still counts as one visit and can no longer be found), request ids are
   dropped, and the address, user agent, typed text, page addresses and error
   context go. That is also what withdrawing analytics consent does.
-- FoodScholar Q&A sessions, which carry their own Redis TTL and expire on their
-  own without an identity to hang from.
+- Nothing in FoodScholar any more, once it serves DELETE /privacy/users/{sub}:
+  its questions, feedback, chat sessions and memory are erased through it
+  (see ``_erase_foodscholar``). An older FoodScholar answers 404 and keeps only
+  Q&A sessions that expire on their own TTL.
 - Langfuse traces of model requests, which live in a separate system this code
   does not reach. They are keyed to the member id, so they become pseudonymous
   once the member rows are gone, but they are NOT deleted. The privacy notice
@@ -81,6 +83,12 @@ async def purge_user(
     except Exception:
         logger.warning("Erasure %s: household lookup failed", user_id, exc_info=True)
         summary["failures"].append("household_lookup")
+
+    await _erase_foodscholar(
+        user_id,
+        [m.get("id") for m in ((household or {}).get("members") or []) if m.get("id")],
+        summary,
+    )
 
     if household:
         members = household.get("members") or []
@@ -138,7 +146,10 @@ async def purge_user(
 
     if delete_account:
         try:
-            KEYCLOAK_ADMIN_CLIENT().delete_user(user_id)
+            from starlette.concurrency import run_in_threadpool
+
+            # Blocking Keycloak call; off the event loop (GW-3).
+            await run_in_threadpool(KEYCLOAK_ADMIN_CLIENT().delete_user, user_id)
             summary["account_deleted"] = True
         except Exception:
             logger.warning("Erasure %s: account deletion failed", user_id, exc_info=True)
@@ -146,6 +157,49 @@ async def purge_user(
 
     logger.info("Erasure complete for %s: %s", user_id, summary)
     return summary
+
+
+#: Pause before the one retry of a failed FoodScholar erasure call.
+_FOODSCHOLAR_RETRY_DELAY = 0.5
+
+
+async def _erase_foodscholar(user_id: str, member_ids, summary: Dict[str, Any]) -> None:
+    """FoodScholar's own copy: questions, feedback, chat sessions, memory.
+
+    Once per member (while the member ids still exist, so before the
+    household goes) and once for the account itself. Each call is tried
+    twice; a call that still fails is logged and reported in the summary,
+    like every other step. A FoodScholar without the route (404) is not a
+    failure: it predates the erasure endpoint.
+    """
+    import asyncio
+
+    from backend.foodscholar import FOODSCHOLAR
+    from exceptions import APIException
+
+    summary.setdefault("foodscholar_erasures", 0)
+    for member_id in [*member_ids, None]:
+        for attempt in (1, 2):
+            try:
+                result = await FOODSCHOLAR.erase_user(user_id, member_id=member_id)
+                if result is not None:
+                    summary["foodscholar_erasures"] += 1
+                break
+            except Exception as exc:
+                retryable = not (
+                    isinstance(exc, APIException) and 400 <= exc.status_code < 500
+                    and exc.status_code != 429
+                )
+                if attempt == 1 and retryable:
+                    await asyncio.sleep(_FOODSCHOLAR_RETRY_DELAY)
+                    continue
+                logger.warning(
+                    "Erasure %s: FoodScholar erasure failed for member %s",
+                    user_id, member_id, exc_info=True,
+                )
+                if "foodscholar" not in summary["failures"]:
+                    summary["failures"].append("foodscholar")
+                break
 
 
 async def anonymise_analytics(user_id: str) -> int:

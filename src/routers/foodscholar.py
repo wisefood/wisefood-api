@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter, Query, Request, Depends
 from fastapi.responses import Response, StreamingResponse
 import httpx
@@ -29,10 +31,11 @@ import kutils
 import context
 from analytics import RECORDER
 from backend.foodscholar import FOODSCHOLAR
+from backend.upstream import UpstreamHTTPError
 from budget import deny_guests, guest_budget
 from api.v1.households import HOUSEHOLD
 from api.v1.household_members import HOUSEHOLD_MEMBER
-from exceptions import AuthorizationError, ConflictError, InvalidError, NotFoundError
+from exceptions import AuthorizationError, ConflictError, DataError, InvalidError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +125,10 @@ async def search_summarize(request: Request, body: SummarizeRequest):
 
 @router.post(
     "/enrich/article",
-    dependencies=[Depends(auth()), Depends(deny_guests)],
+    # An LLM run over an article, written into the catalog: console work, like
+    # every other enrichment route (GW-10). "Not a guest" let any registered
+    # (or freshly claimed) account spend the budget.
+    dependencies=[Depends(auth("admin,expert"))],
 )
 @render()
 async def enrich_article(request: Request, body: ArticleInput):
@@ -476,37 +482,72 @@ async def list_qa_questions(request: Request):
     return await FOODSCHOLAR.get_suggested_questions()
 
 
-@router.get("/qa/tips", dependencies=[Depends(auth())])
+def _supported_languages() -> List[str]:
+    raw = os.getenv("FOODSCHOLAR_LANGUAGES", "en,el,hu,sl")
+    return [code.strip().lower() for code in raw.split(",") if code.strip()]
+
+
+def _learn_language(language: Optional[str]) -> str:
+    """The language a generated tip or quiz is written in.
+
+    Validated against the languages the platform speaks (GW-4): it is part
+    of FoodScholar's cache key and goes into the prompt, so a free-text value
+    was both a way to force a fresh generation per call and a prompt
+    injection channel. An explicit value outside the set is a 422; the
+    browser's locale, used when none is given, falls back to English.
+    """
+    supported = _supported_languages()
+    if language:
+        primary = language.strip().lower().replace("_", "-").split("-", 1)[0]
+        if primary not in supported:
+            raise DataError(
+                detail=f"language must be one of: {', '.join(supported)}",
+                extra={"title": "RequestValidationError"},
+            )
+        return primary
+    locale = (context.get_locale() or "").lower().replace("_", "-").split("-", 1)[0]
+    return locale if locale in supported else "en"
+
+
+@router.get(
+    "/qa/tips",
+    dependencies=[Depends(auth()), Depends(guest_budget("learn"))],
+)
 @render()
 async def list_qa_tips(
     request: Request,
-    member_id: Optional[str] = None,
-    language: Optional[str] = None,
+    member_id: Optional[str] = Query(default=None, max_length=64),
+    language: Optional[str] = Query(default=None, max_length=16),
 ):
     # The tip is generated, so it is only in the reader's language if we say
     # which one. Falls back to the locale the browser already sends on every
     # request, so a caller that forgets the parameter still gets it right.
-    return await FOODSCHOLAR.get_tips(
-        member_id=member_id,
-        language=language or context.get_locale() or "en",
-    )
+    language = _learn_language(language)
+    # Personalised tips read that member's profile (likes, diet, allergens)
+    # through FoodScholar's service account: only for a member the caller
+    # may act for, as on every other member-scoped route.
+    if member_id:
+        await verify_member_access(request, member_id)
+    return await FOODSCHOLAR.get_tips(member_id=member_id, language=language)
 
 
-@router.get("/qa/quiz", dependencies=[Depends(auth())])
+@router.get(
+    "/qa/quiz",
+    dependencies=[Depends(auth()), Depends(guest_budget("learn"))],
+)
 @render()
 async def get_qa_quiz(
     request: Request,
-    member_id: Optional[str] = None,
-    language: Optional[str] = None,
+    member_id: Optional[str] = Query(default=None, max_length=64),
+    language: Optional[str] = Query(default=None, max_length=16),
     count: Optional[int] = Query(default=None, ge=1, le=5),
 ):
     # FoodScholar Learn's question of the day. Same contract as /qa/tips: the
     # quiz is generated, so it is only in the reader's language if we say so.
-    return await FOODSCHOLAR.get_quiz(
-        member_id=member_id,
-        language=language or context.get_locale() or "en",
-        count=count,
-    )
+    language = _learn_language(language)
+    if member_id:
+        await verify_member_access(request, member_id)
+    return await FOODSCHOLAR.get_quiz(member_id=member_id, language=language, count=count)
 
 
 @router.get("/guidelines/storage/{artifact_uuid}", dependencies=[Depends(auth())])
@@ -517,7 +558,8 @@ async def get_guideline_storage(request: Request, artifact_uuid: str):
 
 @router.post(
     "/guidelines/extract/{artifact_uuid}",
-    dependencies=[Depends(auth()), Depends(deny_guests)],
+    # Extraction runs a model over every page of a PDF (GW-10).
+    dependencies=[Depends(auth("admin,expert"))],
 )
 @render()
 async def enqueue_guideline_extraction(
@@ -549,7 +591,9 @@ async def get_guideline_extraction_status(request: Request, artifact_uuid: str):
 
 @router.post(
     "/guidelines/import/{artifact_uuid}",
-    dependencies=[Depends(auth()), Depends(deny_guests)],
+    # Writes extracted rules into a published guide with FoodScholar's own
+    # service account: expert content, expert roles (GW-10).
+    dependencies=[Depends(auth("admin,expert"))],
 )
 @render()
 async def import_guidelines(
@@ -576,7 +620,7 @@ class GuideExportBody(BaseModel):
     )
 
 
-def _guide_export_error(exc: httpx.HTTPStatusError) -> Exception:
+def _guide_export_error(exc) -> Exception:
     """FoodScholar's 400/404/409 as the same status here, instead of a 500."""
     try:
         detail = exc.response.json().get("detail")
@@ -604,7 +648,7 @@ async def enqueue_guide_export(
         return await FOODSCHOLAR.enqueue_guide_export(
             guide_urn, body.model_dump() if body else {}
         )
-    except httpx.HTTPStatusError as exc:
+    except (UpstreamHTTPError, httpx.HTTPStatusError) as exc:
         raise _guide_export_error(exc) from exc
 
 
@@ -616,7 +660,7 @@ async def enqueue_guide_export(
 async def get_guide_export_status(request: Request, guide_urn: str):
     try:
         return await FOODSCHOLAR.get_guide_export_status(guide_urn)
-    except httpx.HTTPStatusError as exc:
+    except (UpstreamHTTPError, httpx.HTTPStatusError) as exc:
         raise _guide_export_error(exc) from exc
 
 
@@ -629,7 +673,7 @@ async def download_guide_export(request: Request, guide_urn: str):
     """The finished workbook, passed through as bytes with its file name."""
     try:
         upstream = await FOODSCHOLAR.download_guide_export(guide_urn)
-    except httpx.HTTPStatusError as exc:
+    except (UpstreamHTTPError, httpx.HTTPStatusError) as exc:
         raise _guide_export_error(exc) from exc
 
     headers = {"Cache-Control": "no-store"}

@@ -6,11 +6,23 @@ import httpx
 import context
 from typing import Any, Dict, Optional
 from main import config
+from backend.upstream import error_for
+from exceptions import GatewayTimeoutError, ServiceUnavailableError
 from api.v1.households import HOUSEHOLD
 from api.v1.household_members import HOUSEHOLD_MEMBER
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _seg(value: Any) -> str:
+    """One path segment for an upstream URL, percent-encoded.
+
+    Every id a caller supplies goes through this before it is put into a
+    path (GW-5): unquoted, `abc?include_disabled=true` became a query string
+    on the upstream call and `..` walked up the upstream's routes.
+    """
+    return quote(str(value), safe="")
 
 
 #: The header the Source Integrator's caller token travels in.
@@ -65,14 +77,34 @@ class FoodScholar:
         return cls._client
 
     @classmethod
-    def _headers(cls, supplied: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _headers(
+        cls,
+        supplied: Optional[Dict[str, str]] = None,
+        assert_as: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, str]:
         """Headers for a downstream call: the correlation id, plus the caller's.
 
         FoodScholar receives identity in the request body (`user_id`,
-        `member_id`), not in a header, so this carries only the correlation id —
-        enough for FoodScholar's log lines to join ours.
+        `member_id`). With FOODSCHOLAR_ASSERTION_SECRET set, the same identity
+        also goes out signed in X-WiseFood-Identity (GW-7), so FoodScholar can
+        check the body against it. No identity header name is ever taken from
+        `supplied` (RW-2).
         """
-        return {**context.outbound_headers(), **(supplied or {})}
+        import identity_assertion
+
+        if assert_as is not None:
+            # The gateway acting for a named subject with no token in flight
+            # (account erasure, the guest reaper).
+            asserted = identity_assertion.header_for_subject(
+                "foodscholar", "FOODSCHOLAR_ASSERTION_SECRET", **assert_as
+            )
+        else:
+            asserted = identity_assertion.header_for("foodscholar", "FOODSCHOLAR_ASSERTION_SECRET")
+        return {
+            **context.outbound_headers(),
+            **identity_assertion.without_identity(supplied),
+            **asserted,
+        }
 
     @classmethod
     async def _request(cls, method: str, endpoint: str, **kwargs) -> httpx.Response:
@@ -83,10 +115,25 @@ class FoodScholar:
         adds later.
         """
         client = cls._require_client()
-        kwargs["headers"] = cls._headers(kwargs.pop("headers", None))
-        response = await client.request(method, endpoint, **kwargs)
-        response.raise_for_status()
+        kwargs["headers"] = cls._headers(
+            kwargs.pop("headers", None), assert_as=kwargs.pop("assert_as", None)
+        )
+        try:
+            response = await client.request(method, endpoint, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
+        # FoodScholar's 404/409/422 used to surface as a 500 (GW-12).
+        if response.status_code >= 400:
+            raise error_for("foodscholar", response, label="FoodScholar")
         return response
+
+    @classmethod
+    async def _raise_for_stream(cls, response: httpx.Response) -> None:
+        if response.status_code >= 400:
+            await response.aread()
+            raise error_for("foodscholar", response, label="FoodScholar")
 
     @classmethod
     async def get(
@@ -121,13 +168,36 @@ class FoodScholar:
         return await cls.get("/")
 
     @classmethod
+    async def erase_user(cls, user_id: str, member_id: Optional[str] = None):
+        """Erase FoodScholar's data for an account: questions, feedback,
+        chat sessions and thread memory (FoodScholar's DELETE
+        /privacy/users/{sub}). Signed as that user, for that member.
+
+        None when FoodScholar does not have the route yet (404): an older
+        FoodScholar keeps nothing this could erase beyond its own TTLs.
+        """
+        from backend.upstream import UpstreamHTTPError
+
+        params = {"member_id": member_id} if member_id else None
+        try:
+            return await cls.delete(
+                f"/api/v1/privacy/users/{_seg(user_id)}",
+                params=params,
+                assert_as={"sub": user_id, "roles": [], "member": member_id},
+            )
+        except UpstreamHTTPError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
+    @classmethod
     async def get_user_sessions(cls, user_id: str):
-        return await cls.get(f"/api/v1/sessions/users/{user_id}")
+        return await cls.get(f"/api/v1/sessions/users/{_seg(user_id)}")
 
     @classmethod
     async def get_session_history(cls, user_id: str, session_id: str):
         return await cls.get(
-            f"/api/v1/sessions/{session_id}/history",
+            f"/api/v1/sessions/{_seg(session_id)}/history",
             params={"user_id": user_id},
         )
 
@@ -154,7 +224,9 @@ class FoodScholar:
                     preferences_text.append(f"{category}: " + ", ".join([f"{item} ({preference})" for item, preference in items.items()]))
                 context += f" with nutritional preferences: {member_profile.get('nutritional_preferences', {}).get('notes', '')}. Dietary preferences: " + "; ".join(preferences_text)
 
-        logger.debug(context)
+        # Not the text itself: it carries the member's diet, allergies and
+        # preferences, and DEBUG is one environment variable away (GW-16).
+        logger.debug("foodscholar.session_context", extra={"chars": len(context)})
         spec = {
             "session_id": str(uuid.uuid4()),
             "user_context": str(context),
@@ -210,16 +282,21 @@ class FoodScholar:
         """
         client = cls._require_client()
         timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
-        async with client.stream(
-            "POST",
-            "/api/v1/qa/ask/stream",
-            json=payload,
-            timeout=timeout,
-            headers=cls._headers()
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream(
+                "POST",
+                "/api/v1/qa/ask/stream",
+                json=payload,
+                timeout=timeout,
+                headers=cls._headers()
+            ) as response:
+                await cls._raise_for_stream(response)
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
 
     # ------------------------------------------------------------ review --
     @classmethod
@@ -290,7 +367,7 @@ class FoodScholar:
     @classmethod
     async def enqueue_article_enrichment(cls, urn: str, payload: dict):
         """Queue selective enrichment for a single catalog article."""
-        return await cls.post(f"/api/v1/enrich/articles/{urn}", json=payload)
+        return await cls.post(f"/api/v1/enrich/articles/{_seg(urn)}", json=payload)
 
     @classmethod
     async def enqueue_articles_enrichment(cls, payload: dict):
@@ -299,7 +376,7 @@ class FoodScholar:
 
     @classmethod
     async def get_article_enrichment_status(cls, urn: str):
-        return await cls.get(f"/api/v1/enrich/articles/{urn}")
+        return await cls.get(f"/api/v1/enrich/articles/{_seg(urn)}")
 
     @classmethod
     async def get_article_enrichment_statuses(cls, urns: list[str]):
@@ -308,7 +385,7 @@ class FoodScholar:
 
     @classmethod
     async def reset_article_enrichment(cls, urn: str):
-        return await cls.delete(f"/api/v1/enrich/articles/{urn}")
+        return await cls.delete(f"/api/v1/enrich/articles/{_seg(urn)}")
 
     @classmethod
     async def get_enrichment_overview(cls):
@@ -334,13 +411,13 @@ class FoodScholar:
 
     @classmethod
     async def integrator_history(cls, session_id: str, user_sub: str):
-        return await cls.get(f"/api/v1/integrator/sessions/{session_id}/history",
+        return await cls.get(f"/api/v1/integrator/sessions/{_seg(session_id)}/history",
                              params={"user_sub": user_sub})
 
     @classmethod
     async def integrator_chat(cls, session_id: str, payload: dict,
                               delegated_token: Optional[str] = None):
-        return await cls.post(f"/api/v1/integrator/sessions/{session_id}/chat",
+        return await cls.post(f"/api/v1/integrator/sessions/{_seg(session_id)}/chat",
                               headers=_delegated(delegated_token),
                               json=payload)
 
@@ -350,7 +427,7 @@ class FoodScholar:
 
     @classmethod
     async def integrator_get_proposal(cls, proposal_id: str):
-        return await cls.get(f"/api/v1/integrator/proposals/{proposal_id}")
+        return await cls.get(f"/api/v1/integrator/proposals/{_seg(proposal_id)}")
 
     @classmethod
     async def integrator_create_proposal(cls, payload: dict):
@@ -359,12 +436,12 @@ class FoodScholar:
     @classmethod
     async def integrator_approve(cls, proposal_id: str, payload: dict):
         return await cls.post(
-            f"/api/v1/integrator/proposals/{proposal_id}/approve", json=payload)
+            f"/api/v1/integrator/proposals/{_seg(proposal_id)}/approve", json=payload)
 
     @classmethod
     async def integrator_reject(cls, proposal_id: str, payload: dict):
         return await cls.post(
-            f"/api/v1/integrator/proposals/{proposal_id}/reject", json=payload)
+            f"/api/v1/integrator/proposals/{_seg(proposal_id)}/reject", json=payload)
 
     @classmethod
     async def integrator_rerank(cls, payload: dict):
@@ -382,7 +459,7 @@ class FoodScholar:
     async def integrator_integrate(cls, proposal_id: str, payload: dict,
                                    delegated_token: Optional[str] = None):
         return await cls.post(
-            f"/api/v1/integrator/proposals/{proposal_id}/integrate", json=payload,
+            f"/api/v1/integrator/proposals/{_seg(proposal_id)}/integrate", json=payload,
             headers=_delegated(delegated_token))
 
     @classmethod
@@ -398,20 +475,25 @@ class FoodScholar:
         client = cls._require_client()
         timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
         headers = {**cls._headers(), **(_delegated(delegated_token) or {})}
-        async with client.stream(
-            "POST",
-            f"/api/v1/integrator/sessions/{session_id}/chat/stream",
-            json=payload,
-            timeout=timeout,
-            headers=headers,
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream(
+                "POST",
+                f"/api/v1/integrator/sessions/{_seg(session_id)}/chat/stream",
+                json=payload,
+                timeout=timeout,
+                headers=headers,
+            ) as response:
+                await cls._raise_for_stream(response)
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
 
     @classmethod
     async def integrator_run(cls, run_id: str):
-        return await cls.get(f"/api/v1/integrator/runs/{run_id}")
+        return await cls.get(f"/api/v1/integrator/runs/{_seg(run_id)}")
 
     @classmethod
     async def integrator_runs(cls, params: dict):
@@ -427,7 +509,7 @@ class FoodScholar:
 
     @classmethod
     async def get_enrichment_batch(cls, batch_id: str):
-        return await cls.get(f"/api/v1/enrich/batches/{batch_id}")
+        return await cls.get(f"/api/v1/enrich/batches/{_seg(batch_id)}")
 
     @classmethod
     async def get_enrichment_worker_status(cls):
@@ -443,7 +525,7 @@ class FoodScholar:
 
     @classmethod
     async def get_guideline_storage(cls, artifact_uuid: str):
-        return await cls.get(f"/api/v1/guidelines/storage/{artifact_uuid}")
+        return await cls.get(f"/api/v1/guidelines/storage/{_seg(artifact_uuid)}")
 
     @classmethod
     async def enqueue_guideline_extraction(cls, artifact_uuid: str, payload: dict | None = None):
@@ -451,7 +533,7 @@ class FoodScholar:
         # empty body means the run has no idea which guide it is reading, and
         # every rule it extracts loses its population context.
         return await cls.post(
-            f"/api/v1/guidelines/extract/{artifact_uuid}", json=payload or {}
+            f"/api/v1/guidelines/extract/{_seg(artifact_uuid)}", json=payload or {}
         )
 
     @classmethod
@@ -460,11 +542,11 @@ class FoodScholar:
 
     @classmethod
     async def get_guideline_extraction_status(cls, artifact_uuid: str):
-        return await cls.get(f"/api/v1/guidelines/extract/{artifact_uuid}")
+        return await cls.get(f"/api/v1/guidelines/extract/{_seg(artifact_uuid)}")
 
     @classmethod
     async def import_guidelines(cls, artifact_uuid: str, payload: dict):
-        return await cls.post(f"/api/v1/guidelines/import/{artifact_uuid}", json=payload)
+        return await cls.post(f"/api/v1/guidelines/import/{_seg(artifact_uuid)}", json=payload)
 
     # ------------------------------------------------------------------ #
     # Guide Excel export (console)
@@ -534,7 +616,7 @@ class FoodScholar:
     ):
         """Write extraction page summaries onto a guide's existing rules."""
         return await cls.post(
-            f"/api/v1/guidelines/corpus/page-summaries/backfill/{guide_urn}",
+            f"/api/v1/guidelines/corpus/page-summaries/backfill/{_seg(guide_urn)}",
             params={"dry_run": dry_run},
         )
 
@@ -547,7 +629,7 @@ class FoodScholar:
         dry_run: bool = True,
     ):
         return await cls.post(
-            f"/api/v1/guidelines/corpus/activate/{guide_urn}",
+            f"/api/v1/guidelines/corpus/activate/{_seg(guide_urn)}",
             params={"require_verified": require_verified, "dry_run": dry_run},
         )
 
@@ -689,16 +771,21 @@ class FoodScholar:
         """
         client = cls._require_client()
         timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
-        async with client.stream(
-            "GET",
-            path,
-            params=params,
-            timeout=timeout,
-            headers=cls._headers({"Accept": "text/event-stream"}),
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream(
+                "GET",
+                path,
+                params=params,
+                timeout=timeout,
+                headers=cls._headers({"Accept": "text/event-stream"}),
+            ) as response:
+                await cls._raise_for_stream(response)
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
 
 
 

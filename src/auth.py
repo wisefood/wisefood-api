@@ -128,7 +128,7 @@ async def api_verify_token(token: str) -> Dict[str, Any]:
         last_err: Optional[Exception] = None
         for aud in accepted_audiences:
             try:
-                return jwt.decode(
+                claims = jwt.decode(
                     token,
                     rsa_key,
                     algorithms=["RS256"],
@@ -138,6 +138,11 @@ async def api_verify_token(token: str) -> Dict[str, Any]:
             except JWTError as e:
                 last_err = e
                 continue
+            if not azp_allowed(claims):
+                raise AuthenticationError(
+                    detail="Bearer token was not issued for this application"
+                )
+            return claims
 
         raise AuthenticationError(
             detail="Bearer token could not be verified"
@@ -172,18 +177,55 @@ def _parse_permissions(perms: Optional[Union[str, Iterable[str]]]) -> List[str]:
     return [str(p).strip().lower() for p in perms if str(p).strip()]
 
 
+def _role_clients() -> List[str]:
+    """The clients whose client roles count as WiseFood roles.
+
+    KEYCLOAK_ROLE_CLIENTS, defaulting to this API's own client. The UI reads
+    realm roles only, so that is where admin/expert/agent/guest live.
+    """
+    configured = config.settings.get("KEYCLOAK_ROLE_CLIENTS")
+    if configured:
+        return list(configured)
+    own = config.settings.get("KEYCLOAK_CLIENT_ID") or "wisefood-api"
+    return [own]
+
+
 def _extract_roles(payload: Dict[str, Any]) -> List[str]:
+    """Realm roles plus the client roles of this API's own client(s) only.
+
+    This used to merge the roles of every client in the token, because a
+    `getattr` on the settings dict always returned None (GW-6): a role
+    called `admin` on any other application in the realm made its holder a
+    WiseFood admin here and in RecipeWrangler.
+    """
     roles: List[str] = []
     realm = payload.get("realm_access") or {}
     roles += realm.get("roles") or []
     resource_access = payload.get("resource_access") or {}
-    client_id = getattr(config.settings, "KEYCLOAK_CLIENT_ID", None)
-    if client_id and client_id in resource_access:
-        roles += resource_access[client_id].get("roles") or []
-    else:
-        for v in resource_access.values():
-            roles += v.get("roles") or []
+    if isinstance(resource_access, dict):
+        for client_id in _role_clients():
+            access = resource_access.get(client_id)
+            if isinstance(access, dict):
+                roles += access.get("roles") or []
     return sorted({str(r).strip().lower() for r in roles if r})
+
+
+def azp_allowed(payload: Dict[str, Any]) -> bool:
+    """Whether the token was issued to one of the platform's own clients.
+
+    The realm is shared with other applications (MinIO, the Keycloak console),
+    and the `account` audience is on almost every token in it, so the
+    audience alone does not say the token was meant for WiseFood. The
+    authorized party (`azp`) does. KEYCLOAK_ALLOWED_AZP set to an empty value
+    switches the check off.
+    """
+    allowed = config.settings.get("KEYCLOAK_ALLOWED_AZP")
+    if allowed is None:
+        allowed = ["wisefood-ui", "wisefood-api", "foodchat", "foodscholar", "recipewrangler"]
+    if not allowed:
+        return True
+    azp = payload.get("azp") or payload.get("client_id")
+    return isinstance(azp, str) and azp in allowed
 
 
 def _check_permissions(user_roles: List[str], required: List[str], match: str) -> bool:
@@ -196,23 +238,28 @@ def _check_permissions(user_roles: List[str], required: List[str], match: str) -
     )
 
 
-# ---------------- Introspection cache (short TTL) ----------------
-_INTROSPECT_CACHE: Dict[str, Tuple[float, bool]] = {}
-_INTROSPECT_TTL = 30  # seconds
-
-
+# ---------------- Introspection (shared, bounded cache) ----------------
 async def _introspect_active(token: str) -> None:
-    now = time.time()
-    hit = _INTROSPECT_CACHE.get(token)
-    if hit and (now - hit[0] < _INTROSPECT_TTL):
-        if hit[1]:
+    """Raise unless Keycloak says the token is active.
+
+    Shares the request-context middleware's cache (bounded LRU, keyed by the
+    token's hash, at most a minute): this used to keep its own unbounded dict
+    keyed by the raw token.
+    """
+    import tokencache
+
+    key = tokencache.digest(token)
+    hit, cached = tokencache.INTROSPECTION.get(key)
+    if hit:
+        status, _payload = cached
+        if status == tokencache.OK:
             return
         raise AuthenticationError(detail="Token inactive")
-    # Perform your server-side check (raises if inactive)
-    # If kutils is sync, run it in a thread:
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, kutils.introspect_token, token)
-    _INTROSPECT_CACHE[token] = (now, True)
+    payload = await loop.run_in_executor(None, kutils.introspect_token, token)
+    tokencache.INTROSPECTION.put(
+        key, (tokencache.OK, payload), tokencache.ttl_for(payload, 30)
+    )
 
 
 # ---------------- Unified dependency ----------------

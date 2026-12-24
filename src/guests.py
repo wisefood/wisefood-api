@@ -30,6 +30,8 @@ import time
 import uuid
 from typing import Any, Dict, List
 
+from starlette.concurrency import run_in_threadpool
+
 import kutils
 from backend.keycloak import KEYCLOAK_ADMIN_CLIENT
 from exceptions import AuthenticationError, AuthorizationError, ConflictError
@@ -136,26 +138,8 @@ def _guest_expires_at(user: Dict[str, Any]) -> int | None:
     return None
 
 
-async def create_guest() -> Dict[str, Any]:
-    """Create an ephemeral guest: Keycloak user + household/member + token."""
-    if not config.settings["GUEST_ENABLED"]:
-        raise AuthorizationError(detail="Guest access is disabled")
-
-    max_active = config.settings["GUEST_MAX_ACTIVE"]
-    if len(_guest_users(max_results=max_active + 1)) >= max_active:
-        raise ConflictError(
-            detail="Guest capacity reached — please try again later"
-        )
-
-    ttl = config.settings["GUEST_TTL_SECONDS"]
-    expires_at = int(time.time()) + ttl
-    username = GUEST_USERNAME_PREFIX + uuid.uuid4().hex[:12]
-    # The realm requires an email on every user (registrationEmailAsUsername),
-    # so guests get a synthetic, never-delivered address. emailVerified=True
-    # prevents any verification mail from being triggered.
-    email = f"{username}@{config.settings['GUEST_EMAIL_DOMAIN']}"
-    password = _generate_password()
-
+def _create_keycloak_guest(username: str, email: str, password: str, expires_at: int) -> str:
+    """The Keycloak half of guest creation. Blocking: run it in a thread."""
     admin = KEYCLOAK_ADMIN_CLIENT()
     user_id = admin.create_user(
         {
@@ -190,9 +174,55 @@ async def create_guest() -> Dict[str, Any]:
             )
     except Exception:
         logger.debug("Guest %s: attribute read-back failed", username, exc_info=True)
+    return user_id
+
+
+def _assign_guest_role(user_id: str) -> None:
+    admin = KEYCLOAK_ADMIN_CLIENT()
+    admin.assign_realm_roles(user_id, [admin.get_realm_role(GUEST_ROLE)])
+
+
+def _guest_token(username: str, email: str, password: str):
+    # With registrationEmailAsUsername the realm may have stored the
+    # email as the username, so fall back to it for the token grant.
+    try:
+        return kutils.get_token(username, password)
+    except AuthenticationError:
+        return kutils.get_token(email, password)
+
+
+async def create_guest() -> Dict[str, Any]:
+    """Create an ephemeral guest: Keycloak user + household/member + token.
+
+    Every Keycloak call runs in a thread: this is an `async` route, and about
+    six synchronous admin calls on the event loop stalled every other request
+    for as long as Keycloak took to answer them (GW-3).
+    """
+    if not config.settings["GUEST_ENABLED"]:
+        raise AuthorizationError(detail="Guest access is disabled")
+
+    max_active = config.settings["GUEST_MAX_ACTIVE"]
+    active = await run_in_threadpool(_guest_users, max_active + 1)
+    if len(active) >= max_active:
+        raise ConflictError(
+            detail="Guest capacity reached — please try again later"
+        )
+
+    ttl = config.settings["GUEST_TTL_SECONDS"]
+    expires_at = int(time.time()) + ttl
+    username = GUEST_USERNAME_PREFIX + uuid.uuid4().hex[:12]
+    # The realm requires an email on every user (registrationEmailAsUsername),
+    # so guests get a synthetic, never-delivered address. emailVerified=True
+    # prevents any verification mail from being triggered.
+    email = f"{username}@{config.settings['GUEST_EMAIL_DOMAIN']}"
+    password = _generate_password()
+
+    user_id = await run_in_threadpool(
+        _create_keycloak_guest, username, email, password, expires_at
+    )
 
     try:
-        admin.assign_realm_roles(user_id, [admin.get_realm_role(GUEST_ROLE)])
+        await run_in_threadpool(_assign_guest_role, user_id)
 
         from api.v1.households import HOUSEHOLD
 
@@ -205,12 +235,7 @@ async def create_guest() -> Dict[str, Any]:
             creator={"sub": user_id},
         )
 
-        # With registrationEmailAsUsername the realm may have stored the
-        # email as the username, so fall back to it for the token grant.
-        try:
-            token = kutils.get_token(username, password)
-        except AuthenticationError:
-            token = kutils.get_token(email, password)
+        token = await run_in_threadpool(_guest_token, username, email, password)
     except Exception:
         # Never leave a half-provisioned guest behind.
         logger.exception("Guest provisioning failed — rolling back %s", username)
@@ -277,6 +302,80 @@ async def mark_household_for_setup(user_id: str) -> bool:
     return True
 
 
+def _claim_in_keycloak(
+    user_id: str, email: str, password: str, first_name: str, last_name: str
+) -> bool:
+    """Steps (1)-(3) of a claim, plus the verification mail. Blocking.
+
+    Returns whether Keycloak accepted the request to send the verification
+    mail. See `claim_guest` for why the steps are in this order.
+    """
+    from exceptions import ConflictError as _Conflict  # local: see module head
+
+    if not is_guest(user_id):
+        raise AuthorizationError(detail="This account is not a guest account")
+
+    admin = KEYCLOAK_ADMIN_CLIENT()
+
+    # Refuse a collision rather than trying to merge. Merging two households is
+    # a real migration with real ways to lose data, and the share link is the
+    # better answer for "I already have an account and want this plan".
+    existing = admin.get_users({"email": email}) or []
+    if any(u.get("id") != user_id for u in existing):
+        raise _Conflict(
+            "That email already has a WiseFood account. Sign in to it instead — "
+            "you can share this plan to yourself from here first."
+        )
+
+    # (1) Identity and credentials. The realm registers email as username, so
+    # the username moves too — leaving `guest-<hex>` behind would also leave a
+    # permanent account matching the reaper's username guard.
+    #
+    # VERIFY_EMAIL as a required action (GW-15): the account cannot sign in
+    # again until the address is proven through Keycloak's own verification
+    # flow. The claim already signs the guest's tab out and sends it to the
+    # login page, which is exactly where Keycloak asks for that proof. Someone
+    # who types another person's address gets an account they cannot use
+    # (and the real owner can still take it over with a password reset).
+    identity = {
+        "username": email,
+        "email": email,
+        "emailVerified": False,
+        **({"firstName": first_name.strip()} if first_name.strip() else {}),
+        **({"lastName": last_name.strip()} if last_name.strip() else {}),
+    }
+    if config.settings.get("GUEST_CLAIM_REQUIRE_EMAIL_VERIFICATION", True):
+        identity["requiredActions"] = ["VERIFY_EMAIL"]
+    admin.update_user(user_id, identity)
+    admin.set_user_password(user_id, password, temporary=False)
+
+    # (2) The role. After this the account is invisible to `reap_expired_guests`
+    # and therefore permanent, which is why it comes before the tidying.
+    try:
+        admin.delete_realm_roles_of_user(user_id, [admin.get_realm_role(GUEST_ROLE)])
+    except Exception:
+        logger.exception("Claim %s: guest role could not be removed", user_id)
+        raise
+
+    # (3) Tidying. Best-effort: the account is already permanent, and failing
+    # the claim here would tell the user it did not work when it did.
+    try:
+        admin.update_user(user_id, {"attributes": {
+            GUEST_ATTRIBUTE: [], GUEST_EXPIRES_ATTRIBUTE: [],
+        }})
+    except Exception:
+        logger.warning("Claim %s: guest attributes not cleared", user_id, exc_info=True)
+
+    try:
+        admin.send_verify_email(user_id=user_id)
+        return True
+    except Exception:
+        # Keycloak's SMTP is separate from ours and may not be configured.
+        # An unverified address is a smaller problem than a failed claim.
+        logger.warning("Claim %s: verification mail not sent", user_id, exc_info=True)
+        return False
+
+
 async def claim_guest(
     user_id: str,
     *,
@@ -308,64 +407,14 @@ async def claim_guest(
     click and would let anybody claim an address they do not own, which
     permanently blocks the real owner from registering it.
     """
-    from exceptions import ConflictError as _Conflict  # local: see module head
-
     email = (email or "").strip().lower()
     if not email:
         raise ValueError("email is required")
 
-    if not is_guest(user_id):
-        raise AuthorizationError(detail="This account is not a guest account")
-
-    admin = KEYCLOAK_ADMIN_CLIENT()
-
-    # Refuse a collision rather than trying to merge. Merging two households is
-    # a real migration with real ways to lose data, and the share link is the
-    # better answer for "I already have an account and want this plan".
-    existing = admin.get_users({"email": email}) or []
-    if any(u.get("id") != user_id for u in existing):
-        raise _Conflict(
-            "That email already has a WiseFood account. Sign in to it instead — "
-            "you can share this plan to yourself from here first."
-        )
-
-    # (1) Identity and credentials. The realm registers email as username, so
-    # the username moves too — leaving `guest-<hex>` behind would also leave a
-    # permanent account matching the reaper's username guard.
-    admin.update_user(user_id, {
-        "username": email,
-        "email": email,
-        "emailVerified": False,
-        **({"firstName": first_name.strip()} if first_name.strip() else {}),
-        **({"lastName": last_name.strip()} if last_name.strip() else {}),
-    })
-    admin.set_user_password(user_id, password, temporary=False)
-
-    # (2) The role. After this the account is invisible to `reap_expired_guests`
-    # and therefore permanent, which is why it comes before the tidying.
-    try:
-        admin.delete_realm_roles_of_user(user_id, [admin.get_realm_role(GUEST_ROLE)])
-    except Exception:
-        logger.exception("Claim %s: guest role could not be removed", user_id)
-        raise
-
-    # (3) Tidying. Best-effort: the account is already permanent, and failing
-    # the claim here would tell the user it did not work when it did.
-    try:
-        admin.update_user(user_id, {"attributes": {
-            GUEST_ATTRIBUTE: [], GUEST_EXPIRES_ATTRIBUTE: [],
-        }})
-    except Exception:
-        logger.warning("Claim %s: guest attributes not cleared", user_id, exc_info=True)
-
-    try:
-        admin.send_verify_email(user_id=user_id)
-        verification_sent = True
-    except Exception:
-        # Keycloak's SMTP is separate from ours and may not be configured.
-        # An unverified address is a smaller problem than a failed claim.
-        logger.warning("Claim %s: verification mail not sent", user_id, exc_info=True)
-        verification_sent = False
+    # Every Keycloak call runs in a thread (GW-3).
+    verification_sent = await run_in_threadpool(
+        _claim_in_keycloak, user_id, email, password, first_name, last_name
+    )
 
     # (4) The household. Same rule as the attributes: the account is theirs
     # whether or not this lands, and if it does not they simply keep the
@@ -417,7 +466,7 @@ async def reap_expired_guests() -> int:
     """
     now = int(time.time())
     reaped = 0
-    guests = _guest_users(max_results=1000)
+    guests = await run_in_threadpool(_guest_users, 1000)
     undetermined = 0
 
     for user in guests:

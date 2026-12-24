@@ -82,6 +82,31 @@ def within_quota(user_id: str) -> bool:
     return True
 
 
+async def take_send_quota(user_id: str, ip: Optional[str] = None) -> bool:
+    """Whether this send is within every daily cap, counting it if so (GW-13).
+
+    Three caps, all in Redis so they hold across restarts, deploys and
+    replicas (the in-process `_sent` reset on every one of them):
+    MAIL_DAILY_LIMIT per account, MAIL_IP_DAILY_LIMIT per client address, and
+    MAIL_GLOBAL_DAILY_LIMIT for the whole platform, which bounds what any
+    number of accounts can make our domain send. If Redis is down the counts
+    are kept in-process, per replica.
+    """
+    from budget import incr_counter
+    from main import config
+
+    day = time.strftime("%Y%m%d", time.gmtime())
+    per_account = int(config.settings.get("MAIL_DAILY_LIMIT", 20))
+    per_ip = int(config.settings.get("MAIL_IP_DAILY_LIMIT", 40))
+    overall = int(config.settings.get("MAIL_GLOBAL_DAILY_LIMIT", 1000))
+
+    if await incr_counter(f"mail:account:{user_id}:{day}", _DAY) > per_account:
+        return False
+    if ip and await incr_counter(f"mail:ip:{ip}:{day}", _DAY) > per_ip:
+        return False
+    return await incr_counter(f"mail:all:{day}", _DAY) <= overall
+
+
 def _send_blocking(message: EmailMessage) -> None:
     from main import config
 

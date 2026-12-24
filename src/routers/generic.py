@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from exceptions import APIException
 
 import context
+from redact import redact_path
 
 log = getLogger(__name__)
 
@@ -76,8 +77,17 @@ class APIEnvelope(BaseModel):
     success: bool = True
     result: Any
 
+def _help(request: Request) -> str:
+    """The request's path, for the envelope's `help` field.
+
+    It was the full URL, which echoed the Host header, the scheme the proxy
+    saw and every query parameter back to the caller (GW-14).
+    """
+    return request.url.path
+
+
 def _ok(result: Any, request: Request) -> APIEnvelope:
-    return APIEnvelope(help=str(request.url), result=result)
+    return APIEnvelope(help=_help(request), result=result)
 
 # ---------- Helpers ----------
 T = TypeVar("T")
@@ -175,7 +185,7 @@ def render(
                         f"api.request:{ev}",
                         extra={
                             "method": req.method,
-                            "path": req.url.path,
+                            "path": redact_path(req.url.path),
                             "status": 200,
                             "duration_ms": round(duration, 2),
                             "request_id": rid,
@@ -194,7 +204,7 @@ def render(
                     f"api.api_exception:{ev}",
                     extra={
                         "method": req.method,
-                        "path": req.url.path,
+                        "path": redact_path(req.url.path),
                         "status": exc.status_code,
                         "code": getattr(exc, "code", None),
                         "detail": exc.detail,
@@ -216,7 +226,7 @@ def render(
                     f"api.unexpected:{ev}",
                     extra={
                         "method": req.method,
-                        "path": req.url.path,
+                        "path": redact_path(req.url.path),
                         "duration_ms": round(dur, 2),
                         "request_id": rid,
                     },
@@ -303,7 +313,7 @@ def _to_simple_response(request: Request, exc: APIException):
             "detail": detail,
             "code": code,
         },
-        "help": str(request.url),
+        "help": _help(request),
     }
     from fastapi.responses import JSONResponse
     return JSONResponse(

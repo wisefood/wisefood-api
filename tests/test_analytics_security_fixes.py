@@ -32,22 +32,44 @@ def _as(monkeypatch, sub="user-1", roles=("user",)):
     import auth as auth_module
     import kutils
 
-    payload = {"sub": sub, "realm_access": {"roles": list(roles)}, "preferred_username": sub}
+    # azp: since GW-6 only tokens issued to the platform's clients count.
+    payload = {"sub": sub, "azp": "wisefood-ui", "realm_access": {"roles": list(roles)}, "preferred_username": sub}
 
     async def verify(token):
         return payload
 
+    async def plausible(token):
+        return True
+
+    import tokencache
+
     monkeypatch.setattr(auth_module, "api_verify_token", verify)
+    # GW-3: the middleware checks a token's signature against the realm's keys
+    # before introspecting; there is no realm here.
+    monkeypatch.setattr(tokencache, "plausible", plausible)
     monkeypatch.setattr(kutils, "current_user", lambda request: payload)
     monkeypatch.setattr(kutils, "get_user_by_token", lambda token: payload)
     # The request middleware caches what a token resolved to, so each identity
     # needs a token of its own or the previous test's caller is reused.
     global _TOKEN
-    _TOKEN = f"test-{sub}-{'-'.join(roles)}-{time.monotonic_ns()}"
+    _TOKEN = _jwt_shaped(f"{sub}-{'-'.join(roles)}-{time.monotonic_ns()}")
     return payload
 
 
-_TOKEN = "test-token"
+def _jwt_shaped(name: str) -> str:
+    """A JWT-shaped placeholder: since GW-3 the gateway never resolves a bearer
+    string that isn't header.payload.signature, so a plain test string would
+    leave the caller anonymous."""
+    import base64
+    import json
+
+    def seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{seg({'alg': 'RS256', 'kid': 'k1'})}.{seg({'name': name})}.c2ln"
+
+
+_TOKEN = _jwt_shaped("test-token")
 
 
 def _consent(monkeypatch, allowed):

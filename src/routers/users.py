@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 import kutils
 from auth import auth
+from budget import ip_rate_limit
 from exceptions import DataError, InternalError
 from routers.generic import render
 from schemas import (
@@ -42,16 +43,14 @@ def client_ip(request: Request) -> Optional[str]:
     """
     Best-effort client IP for consent audit records.
 
-    The API is deployed behind nginx-ingress, which appends the original
-    client address to X-Forwarded-For; the FIRST entry of that header is the
-    real client. When the header is absent (e.g. direct access in local
-    development) fall back to the socket peer address. Returns None only if
-    neither is available (e.g. some test clients).
+    X-Forwarded-For is read only when the socket peer is one of our own
+    proxies, and from the right: the first entry is whatever the client
+    wrote, which made the audit trail forgeable (GW-9). See clientip.py.
+    Returns None only if no address is available (e.g. some test clients).
     """
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else None
+    from clientip import client_ip as _resolve_client_ip
+
+    return _resolve_client_ip(request)
 
 
 # ========== Account Erasure ==========
@@ -66,12 +65,12 @@ def client_ip(request: Request) -> Optional[str]:
         "their profiles, meal plans, favorites, adapted recipes and saved "
         "items (all by database cascade), their FoodChat conversations, and "
         "finally the account itself.\n\n"
-        "Three things survive, and the privacy notice says so: the append-only "
+        "FoodScholar's questions, feedback and chat sessions are erased too. "
+        "Two things survive, and the privacy notice says so: the append-only "
         "consent ledger, which is the record that a lawful basis existed for "
         "the processing that already happened and which no longer resolves to "
-        "a person once the account is gone; FoodScholar Q&A sessions, which "
-        "carry their own short expiry; and Langfuse traces of model requests, "
-        "which live in a separate system this flow does not reach.\n\n"
+        "a person once the account is gone; and Langfuse traces of model "
+        "requests, which live in a separate system this flow does not reach.\n\n"
         "Household members other than the owner are deleted with the "
         "household — a household cannot outlive the account that owns it."
     ),
@@ -199,14 +198,20 @@ async def api_record_my_consent(
 
 @router.post(
     "/me/claim",
-    dependencies=[Depends(auth())],
+    dependencies=[
+        Depends(auth()),
+        # Each claim writes an identity into Keycloak and asks it to send a
+        # mail: throttled per client address (GW-15), and per account below.
+        Depends(ip_rate_limit("guest_claim", limit=5, window_seconds=3600)),
+    ],
     summary="Turn the current guest account into a permanent one",
     description=(
         "Keep a guest session as a real account. Nothing is copied or moved: "
         "a guest is already a Keycloak user, so the same account gains an "
         "email and a password and stops expiring, and every meal plan, chat "
         "and household setting stays exactly where it is. The email is left "
-        "unverified and Keycloak is asked to send its verification mail. "
+        "unverified and Keycloak is asked to send its verification mail; "
+        "the account cannot sign in again until the address is verified. "
         "The household keeps its guest placeholder names until the person "
         "signs in again: it is flagged `metadata.onboarding = \"pending\"` so "
         "the console runs the setup wizard once (`household_setup_pending` in "
@@ -220,9 +225,16 @@ async def api_claim_guest_account(request: Request, body: GuestClaim):
     """Upgrade the caller's own guest account. The user id comes from the
     token's `sub`, never from the body — this must never be able to claim
     somebody else's session."""
+    from budget import incr_counter
+    from exceptions import RateLimitError
     from guests import claim_guest
 
     user_id = kutils.current_user(request)["sub"]
+    if await incr_counter(f"ratelimit:guest_claim_user:{user_id}", 3600) > 5:
+        raise RateLimitError(
+            detail="Too many attempts to keep this account. Please try again later.",
+            retry_after=3600,
+        )
     return await claim_guest(
         user_id,
         email=body.email,

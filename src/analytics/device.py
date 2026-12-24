@@ -291,82 +291,14 @@ def request_ip(request) -> Optional[str]:
     whenever a proxy appends rather than overwrites. The gateway's own
     `clientip.client_ip` (GW-9) decides — the socket peer, and the forwarded
     chain read from the right only through trusted proxies — so analytics and
-    the IP rate limits agree on who is calling. Until that module is on this
-    branch, `_resolve_client_ip` below is a copy of the same rule.
+    the IP rate limits agree on who is calling.
     """
+    from clientip import client_ip as gateway_client_ip  # the gateway's (GW-9)
     try:
-        from clientip import client_ip as gateway_client_ip  # the gateway's (GW-9)
-    except ImportError:
-        gateway_client_ip = None
-    try:
-        if gateway_client_ip is not None:
-            value = gateway_client_ip(request)
-        else:
-            peer = request.client.host if getattr(request, "client", None) else None
-            value = _resolve_client_ip(peer, request.headers.get("x-forwarded-for"))
+        value = gateway_client_ip(request)
     except Exception:
         return None
     if not value or value == "unknown":
         return None
     return str(value)
 
-
-# --- A copy of the gateway's `clientip.resolve` (branch fix/security-gateway-
-# 2026-12-24, GW-9). Used only while that module is absent; delete this block
-# once both branches are merged and `clientip` is importable everywhere.
-_DEFAULT_TRUSTED_PROXIES = (
-    "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7"
-)
-
-
-def _trusted_networks():
-    networks = []
-    for part in os.getenv("TRUSTED_PROXY_CIDRS", _DEFAULT_TRUSTED_PROXIES).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        try:
-            networks.append(ipaddress.ip_network(part, strict=False))
-        except ValueError:
-            continue
-    return networks
-
-
-def _parse_address(value: str):
-    value = (value or "").strip().strip('"')
-    if not value:
-        return None
-    if value.startswith("["):
-        value = value[1:].split("]", 1)[0]
-    elif value.count(":") == 1 and "." in value:
-        value = value.split(":", 1)[0]
-    try:
-        return ipaddress.ip_address(value)
-    except ValueError:
-        return None
-
-
-def _is_trusted_proxy(address, networks) -> bool:
-    return any(address in network for network in networks if address.version == network.version)
-
-
-def _resolve_client_ip(peer: Optional[str], forwarded_for: Optional[str]) -> Optional[str]:
-    """The client address: the peer, or through trusted proxies the right-most
-    untrusted `X-Forwarded-For` hop (or exactly TRUSTED_PROXY_HOPS from the
-    right, when the deployment sets it)."""
-    peer_ip = _parse_address(peer or "")
-    if peer_ip is None:
-        return peer or None
-    networks = _trusted_networks()
-    if not _is_trusted_proxy(peer_ip, networks):
-        return str(peer_ip)
-    hops = [hop for hop in (_parse_address(p) for p in (forwarded_for or "").split(",")) if hop]
-    if not hops:
-        return str(peer_ip)
-    raw_hops = (os.getenv("TRUSTED_PROXY_HOPS") or "").strip()
-    if raw_hops.isdigit() and int(raw_hops) > 0:
-        return str(hops[-min(int(raw_hops), len(hops))])
-    for hop in reversed(hops):
-        if not _is_trusted_proxy(hop, networks):
-            return str(hop)
-    return str(hops[0])

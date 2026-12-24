@@ -5,7 +5,9 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+import os
+
+from sqlalchemy import select, delete, func
 from uuid import uuid4
 
 from entity import Entity
@@ -20,6 +22,27 @@ from backend.redis import REDIS
 # cache them briefly and invalidate on every write. Cache failures must never
 # break profile reads, hence the blanket try/excepts.
 _PROFILE_CACHE_TTL_SECONDS = 300
+
+
+def _row_cap(env_name: str, default: int) -> int:
+    """How many rows of one kind a member may hold (GW-11).
+
+    Generous on purpose: the point is that a script cannot grow the table
+    without bound, not to ration anybody's library.
+    """
+    try:
+        value = int(os.getenv(env_name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+async def _refuse_if_full(db, model, cap: int, what: str, *conditions) -> None:
+    count = await db.scalar(select(func.count()).select_from(model).where(*conditions))
+    if (count or 0) >= cap:
+        raise ConflictError(
+            detail=f"This member already has {cap} {what}. Remove some before adding more."
+        )
 
 
 def _profile_cache_key(member_id: str) -> str:
@@ -575,6 +598,14 @@ class HouseholdMemberEntity(Entity):
             if existing:
                 return existing.to_dict()
 
+            await _refuse_if_full(
+                db,
+                MemberSavedItem,
+                _row_cap("MEMBER_SAVED_ITEMS_MAX", 1000),
+                "saved items of this kind",
+                MemberSavedItem.member_id == member_id,
+                MemberSavedItem.item_type == item_type,
+            )
             saved = MemberSavedItem(
                 member_id=member_id, item_type=item_type, item_ref=item_ref
             )
@@ -753,6 +784,13 @@ class HouseholdMemberEntity(Entity):
                 await db.flush()
                 adapted_dict = existing.to_dict()
             else:
+                await _refuse_if_full(
+                    db,
+                    MemberAdaptedRecipe,
+                    _row_cap("MEMBER_ADAPTED_RECIPES_MAX", 300),
+                    "adapted recipes",
+                    MemberAdaptedRecipe.member_id == member_id,
+                )
                 adapted = MemberAdaptedRecipe(
                     member_id=member_id,
                     recipe_id=recipe_id,

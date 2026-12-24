@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 import kutils
 from auth import auth
-from exceptions import AuthorizationError, NotFoundError
+from exceptions import AuthorizationError, NotFoundError, RateLimitError
 from routers.generic import render
 
 router = APIRouter(prefix="/api/v1/shares", tags=["Sharing"])
@@ -216,8 +216,9 @@ class ShareEmail(BaseModel):
         "Sends the plan as a styled email carrying the share link. Only the "
         "owner of the link may send it, and only the scrubbed snapshot goes "
         "out — mail cannot be recalled, so it carries the food and not the "
-        "people. Omit `to` to send it to your own address; guests have no "
-        "deliverable address and must name one."
+        "people. Omit `to` to send it to your own address. Not available to "
+        "guest accounts (403). Daily caps per account, per address and for the "
+        "platform (429)."
     ),
 )
 @render()
@@ -230,6 +231,14 @@ async def api_email_share(request: Request, token: str, body: ShareEmail):
 
     user = kutils.current_user(request)
     user_id = user["sub"]
+
+    # Guests cost nothing to mint and have no address of their own: letting
+    # them mail anybody made WiseFood a mail relay with attacker-chosen text
+    # (GW-13). Keeping the account is one form away, and so is the button.
+    if kutils.is_guest(request):
+        raise AuthorizationError(
+            detail="Create a free account to send plans by email."
+        )
 
     # Owner only — and read through `list_shares` so a revoked or expired
     # link cannot be mailed out after the fact.
@@ -244,8 +253,10 @@ async def api_email_share(request: Request, token: str, body: ShareEmail):
 
     # A send from our domain on somebody's say-so is a spam relay if it is
     # unbounded, and a guest account costs nothing to mint.
-    if not mailer.within_quota(user_id):
-        raise AuthorizationError(
+    from clientip import client_ip
+
+    if not await mailer.take_send_quota(user_id, client_ip(request)):
+        raise RateLimitError(
             detail="You have sent the maximum number of emails for today"
         )
 

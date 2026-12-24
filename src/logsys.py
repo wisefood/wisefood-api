@@ -126,6 +126,9 @@ def configure():
             "disable_existing_loggers": False,
             "filters": {
                 "context": {"()": "logsys.ContextFilter"},
+                # Share tokens, unsubscribe tokens and preview signatures are
+                # credentials; they leave the access log shortened (GW-16).
+                "redact": {"()": "redact.AccessLogRedactor"},
             },
             "formatters": {
                 "standard": {
@@ -152,7 +155,7 @@ def configure():
                     "class": "logging.StreamHandler",
                     "level": "INFO",
                     "formatter": uvicorn_formatter,
-                    "filters": ["context"],
+                    "filters": ["redact", "context"],
                     "stream": "ext://sys.stdout",
                 },
                 "uvicorn_error": {
