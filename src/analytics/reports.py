@@ -23,6 +23,30 @@ from analytics.recorder import label_allowed
 
 logger = logging.getLogger(__name__)
 
+
+def _report_session():
+    """A database session for a console report.
+
+    From the report pool (`analytics.db.report_session_factory`): small, its
+    own, and with a statement timeout on every connection, so a slow report
+    over a year of data is cancelled rather than holding connections and CPU
+    the rest of the gateway needs. Retention, which deletes in bulk from the
+    CronJob, keeps the shared pool.
+    """
+    from analytics.db import report_session_factory
+
+    return report_session_factory()()
+
+
+#: The deepest a list may be paged with `offset`. Past this, narrow the
+#: period: an offset scan re-reads every skipped row on every page.
+MAX_OFFSET = 10_000
+
+#: How far before a window a FoodChat conversation's earlier turns are looked
+#: for, so a conversation still going on is not shown cut in half — without
+#: re-aggregating every chat event ever recorded on every page of the list.
+CONVERSATION_LOOKBACK = timedelta(days=30)
+
 MAX_TIMELINE = 500
 
 #: What separates a click's area from the rest of its key — the browser writes
@@ -400,13 +424,12 @@ async def session_summary(
     which table each of those lives in.
     """
     from analytics.noise import felt_failure, recorder_delivery
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, ClientError, FeedbackRecord, LLMUsage, SearchQuery, UIInteraction
 
     limit = max(1, min(int(timeline_limit or 100), MAX_TIMELINE))
     start = max(0, int(timeline_offset or 0))
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         counts_by_type = (
             await db.execute(
                 select(ActivityEvent.event_type, func.count())
@@ -863,7 +886,6 @@ async def recent_sessions(
     by user — an unconsented session is still counted, it just cannot be
     attributed.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent
 
     size = max(1, min(int(limit or 50), 200))
@@ -885,7 +907,7 @@ async def recent_sessions(
     if user_id:
         query = query.where(ActivityEvent.user_id == user_id)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         rows = (await db.execute(query)).all()
 
     return [
@@ -1072,14 +1094,13 @@ async def journeys(
     that generates plans nobody keeps, or a search that is always followed by
     a second search, look healthy in every count.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, FeedbackRecord, SearchQuery
 
     window = _window(days, since, until)
     in_window = ActivityEvent.occurred_at.between(window.since, window.until)
     props = ActivityEvent.props
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         chat_rows = (
             await db.execute(
                 select(
@@ -1301,13 +1322,12 @@ async def overview(*, days: int = 7, since: Optional[str] = None, until: Optiona
     One call rather than eight, because the alternative is a dashboard that
     fires eight queries on load and shows eight separate spinners.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, FeedbackRecord, LLMUsage, SearchQuery
 
     window = _window(days, since, until)
     since = window.since
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         totals = (
             await db.execute(
                 select(
@@ -1396,7 +1416,7 @@ async def overview(*, days: int = 7, since: Optional[str] = None, until: Optiona
 
     consented = 0
     try:
-        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+        async with _report_session() as db:
             rows = (
                 await db.execute(
                     select(UserConsent.user_id, UserConsent.consent_type)
@@ -1457,10 +1477,9 @@ async def overview(*, days: int = 7, since: Optional[str] = None, until: Optiona
 
 async def _totals_for(since, until) -> Dict[str, Any]:
     """The handful of figures the overview compares between two periods."""
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, FeedbackRecord, LLMUsage, SearchQuery
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         events, users, sessions = (
             await db.execute(
                 select(
@@ -1525,14 +1544,13 @@ async def attention(*, days: int = 7, since: Optional[str] = None, until: Option
     item carries a count, a severity and the page that acts on it — a number
     with no action attached is decoration.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, ExpertReview, FeedbackRecord, LLMUsage, SearchQuery
 
     window = _window(days, since, until)
     since = window.since
     items: List[Dict[str, Any]] = []
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         zero_total, zero_distinct = (
             await db.execute(
                 select(func.count(), func.count(func.distinct(SearchQuery.query_hash)))
@@ -1772,14 +1790,13 @@ async def trending_queries(*, days: int = 7, limit: int = 20, since: Optional[st
     twice yesterday and forty times today matters more than one that has run
     forty times a day for a month, and a raw top-N never shows it.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import SearchQuery
 
     window = _window(days, since, until)
     since, previous_since = window.since, window.previous_since
     size = _clamp(limit, 20, 100)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         current = (
             await db.execute(
                 select(
@@ -1843,13 +1860,12 @@ async def trending_queries(*, days: int = 7, limit: int = 20, since: Optional[st
 async def zero_result_queries(*, days: int = 7, limit: int = 20,
     offset: int = 0, since: Optional[str] = None, until: Optional[str] = None) -> Dict[str, Any]:
     """Searches that found nothing — the catalogue's to-do list."""
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import SearchQuery
 
     window = _window(days, since, until)
     size, start = _page(limit, offset, 20, 100)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         rows = (
             await db.execute(
                 select(
@@ -1910,7 +1926,6 @@ async def route_performance(*, days: int = 7, limit: int = 25,
     Percentiles rather than an average, because an average latency hides the
     tail that people actually notice.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent
 
     window = _window(days, since, until)
@@ -1921,7 +1936,7 @@ async def route_performance(*, days: int = 7, limit: int = 25,
         ActivityEvent.route.isnot(None),
     ]
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         rows = (
             await db.execute(
                 select(
@@ -2006,13 +2021,12 @@ async def search_quality(*, days: int = 7, since: Optional[str] = None, until: O
     it is the clearest signal that the query understanding is producing
     unsatisfiable filters.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import SearchQuery
 
     window = _window(days, since, until)
     scoped = [SearchQuery.occurred_at >= window.since]
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         totals = (
             await db.execute(
                 select(
@@ -2098,14 +2112,13 @@ async def feedback_by_target(*, days: int = 30, limit: int = 25,
     disliked — the recipe, the article, the answer — which is the version
     somebody can go and fix.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import FeedbackRecord
 
     window = _window(days, since, until)
     size, start = _page(limit, offset, 25, 100)
     negative = FeedbackRecord.rating_value.in_(_NEGATIVE_VALUES)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         rows = (
             await db.execute(
                 select(
@@ -2182,7 +2195,6 @@ async def search_funnel(*, days: int = 7, since: Optional[str] = None, until: Op
     clicks is a results page that is not persuading anyone, which no count of
     searches alone reveals.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent
 
     window = _window(days, since, until)
@@ -2200,7 +2212,7 @@ async def search_funnel(*, days: int = 7, since: Optional[str] = None, until: Op
             )
         ).one()
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         searched = await step(db, "recipe.search")
         clicked = await step(db, "recipe.result_click")
         viewed = await step(db, "recipe.view")
@@ -2233,7 +2245,6 @@ async def user_activity(
     way past it: an expert looking for one person could neither recognise them
     nor reach page two.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, FeedbackRecord, LLMUsage, SearchQuery
 
     window = _window(days, since, until)
@@ -2244,7 +2255,7 @@ async def user_activity(
     # and offer a next page rather than ending in a silent truncation.
     total = 0
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         rows = (
             await db.execute(
                 select(
@@ -2420,7 +2431,6 @@ async def llm_usage_report(*, days: int = 30, limit: int = 50, since: Optional[s
     named, because a spend figure that silently omits them reads the same as a
     platform nobody used.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import LLMUsage
 
     window = _window(days, since, until)
@@ -2445,7 +2455,7 @@ async def llm_usage_report(*, days: int = 30, limit: int = 50, since: Optional[s
             .limit(size)
         )
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         by_model = (await db.execute(totals(LLMUsage.model))).all()
         by_app = (await db.execute(totals(LLMUsage.app))).all()
         by_feature = (await db.execute(totals(LLMUsage.feature))).all()
@@ -2557,7 +2567,6 @@ async def feedback_inbox(
     platform-wide inbox, which is the wrong place to stand when the question is
     "is there anything wrong with this dish".
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import FeedbackRecord
 
     size, start = _clamp(limit, 50, 200), max(0, int(offset or 0))
@@ -2575,7 +2584,7 @@ async def feedback_inbox(
     if target_id:
         query = query.where(FeedbackRecord.target_id == str(target_id))
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         total = await db.scalar(select(func.count()).select_from(query.subquery()))
         rows = (
             (
@@ -2600,12 +2609,11 @@ async def set_feedback_status(feedback_id: int, status: str) -> bool:
     """Move one feedback item through the triage workflow."""
     from sqlalchemy import update
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import FeedbackRecord
 
     if status not in ("new", "triaged", "resolved"):
         raise ValueError("status must be new, triaged or resolved")
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         result = await db.execute(
             update(FeedbackRecord.__table__)
             .where(FeedbackRecord.__table__.c.id == int(feedback_id))
@@ -2635,7 +2643,6 @@ async def record_review(
     """
     from sqlalchemy.dialects.postgresql import insert
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ExpertReview
 
     table = ExpertReview.__table__
@@ -2649,7 +2656,7 @@ async def record_review(
         "tags": list(tags or []) or None,
         "request_id": request_id,
     }
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         stmt = insert(table).values(**values)
         await db.execute(
             stmt.on_conflict_do_update(
@@ -2720,10 +2727,9 @@ async def _annotate_trace(
         return None
     try:
         from backend.langfuse_read import LangfuseReadClient
-        from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
         from sql import ExpertReview, LLMUsage
 
-        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+        async with _report_session() as db:
             trace_id = await db.scalar(
                 select(LLMUsage.trace_id)
                 .where(LLMUsage.request_id == request_id, LLMUsage.trace_id.isnot(None))
@@ -2744,7 +2750,7 @@ async def _annotate_trace(
 
         from sqlalchemy import update
 
-        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+        async with _report_session() as db:
             await db.execute(
                 update(ExpertReview.__table__)
                 .where(
@@ -2769,7 +2775,6 @@ async def list_reviews(
     target_id: Optional[str] = None,
     reviewer_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ExpertReview
 
     size, start = _clamp(limit, 50, 200), max(0, int(offset or 0))
@@ -2781,7 +2786,7 @@ async def list_reviews(
     if reviewer_id:
         query = query.where(ExpertReview.reviewer_id == reviewer_id)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         total = await db.scalar(select(func.count()).select_from(query.subquery()))
         rows = (
             (
@@ -2807,54 +2812,54 @@ async def expert_activity(*, days: int = 30, limit: int = 100,
     offset: int = 0, since: Optional[str] = None, until: Optional[str] = None) -> Dict[str, Any]:
     """Who did what with their privileges.
 
-    The record the platform never kept: every privileged proxy authorised and
-    forwarded without leaving a trace of who acted or what they looked at.
+    Read from the access trail (`analytics.privileged_access`), which neither
+    the reader's consent nor any capture switch can thin out. Falls back to the
+    activity events this used to be built from when the trail's table has not
+    been created yet, and says which one it read.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
-    from sql import ActivityEvent
+    from sql import PrivilegedAccess
 
     window = _window(days, since, until)
     size, start = _page(limit, offset, 100, 500)
+    trail = PrivilegedAccess
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
-        by_actor = (
-            await db.execute(
-                select(
-                    ActivityEvent.user_id,
-                    ActivityEvent.event_type,
-                    func.count(),
-                    func.max(ActivityEvent.occurred_at),
-                )
-                .where(
-                    ActivityEvent.occurred_at >= window.since,
-                    ActivityEvent.event_type.like("expert.%")
-                    | ActivityEvent.event_type.like("admin.%"),
-                )
-                .group_by(ActivityEvent.user_id, ActivityEvent.event_type)
-                .order_by(func.count().desc())
-            )
-        ).all()
-
-        recent = (
-            (
+    try:
+        async with _report_session() as db:
+            by_actor = (
                 await db.execute(
-                    select(ActivityEvent)
-                    .where(
-                        ActivityEvent.occurred_at >= window.since,
-                        ActivityEvent.event_type.like("expert.%")
-                        | ActivityEvent.event_type.like("admin.%"),
+                    select(
+                        trail.actor_id,
+                        trail.action,
+                        func.count(),
+                        func.max(trail.occurred_at),
                     )
-                    .order_by(ActivityEvent.occurred_at.desc())
-                    .limit(size)
-                .offset(start)
+                    .where(trail.occurred_at.between(window.since, window.until))
+                    .group_by(trail.actor_id, trail.action)
+                    .order_by(func.count().desc())
                 )
+            ).all()
+            recent = (
+                (
+                    await db.execute(
+                        select(trail)
+                        .where(trail.occurred_at.between(window.since, window.until))
+                        .order_by(trail.occurred_at.desc(), trail.id.desc())
+                        .limit(size)
+                        .offset(start)
+                    )
+                )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
+        source = "privileged_access"
+    except Exception:
+        logger.warning("analytics.privileged_trail_unreadable_falling_back", exc_info=True)
+        by_actor, recent = await _expert_activity_from_events(window, size, start)
+        source = "event"
 
     return {
         **window,
+        "source": source,
         "by_actor": [
             {
                 "user_id": user_id,
@@ -2866,6 +2871,43 @@ async def expert_activity(*, days: int = 30, limit: int = 100,
         ],
         "recent": [row.to_dict() for row in recent],
     }
+
+
+async def _expert_activity_from_events(window, size: int, start: int):
+    """The pre-trail reading: `expert.*` / `admin.*` activity events."""
+    from sql import ActivityEvent
+
+    privileged = ActivityEvent.event_type.like("expert.%") | ActivityEvent.event_type.like(
+        "admin.%"
+    )
+    async with _report_session() as db:
+        by_actor = (
+            await db.execute(
+                select(
+                    ActivityEvent.user_id,
+                    ActivityEvent.event_type,
+                    func.count(),
+                    func.max(ActivityEvent.occurred_at),
+                )
+                .where(ActivityEvent.occurred_at >= window.since, privileged)
+                .group_by(ActivityEvent.user_id, ActivityEvent.event_type)
+                .order_by(func.count().desc())
+            )
+        ).all()
+        recent = (
+            (
+                await db.execute(
+                    select(ActivityEvent)
+                    .where(ActivityEvent.occurred_at >= window.since, privileged)
+                    .order_by(ActivityEvent.occurred_at.desc())
+                    .limit(size)
+                    .offset(start)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return by_actor, recent
 
 
 # --------------------------------------------------------------- retention --
@@ -2901,10 +2943,9 @@ async def apply_retention(days: int) -> Dict[str, int]:
         (ClientError, ClientError.occurred_at),
         (UIInteraction, UIInteraction.occurred_at),
         (WebVital, WebVital.occurred_at),
-        # Feedback is kept: somebody took the trouble to write it, and an
-        # expert may not have read it yet. error_group is kept for the same
-        # reason in reverse — it is the history of what has broken, it holds
-        # no identity, and one row stands for however many occurrences.
+        # Feedback and expert reviews are not deleted — a rating feeds
+        # aggregates, and a verdict is the record of a judgement — but their
+        # words and the person behind them are, below.
     ):
         table = model.__table__
         total = 0
@@ -2952,7 +2993,90 @@ async def apply_retention(days: int) -> Dict[str, int]:
         if len(ids) < batch:
             break
     removed["client_session"] = total
+
+    # What used to be kept forever. Each step is its own transaction and a
+    # failure is logged, not raised: one missing table must not stop the rest.
+    from sqlalchemy import or_, update
+
+    from sql import ErrorGroup, ExpertReview, FeedbackRecord, PrivilegedAccess
+
+    steps = (
+        # A rating keeps its value and target, so the trend and the per-recipe
+        # counts stay right; the comment (up to 4000 characters, named for
+        # anyone who consented) and the links to a person and a visit go.
+        (
+            "feedback",
+            update(FeedbackRecord.__table__)
+            .where(
+                FeedbackRecord.occurred_at < cutoff,
+                or_(
+                    FeedbackRecord.comment.isnot(None),
+                    FeedbackRecord.user_id.isnot(None),
+                    FeedbackRecord.member_id.isnot(None),
+                    FeedbackRecord.client_session_id.isnot(None),
+                    FeedbackRecord.request_id.isnot(None),
+                ),
+            )
+            .values(
+                comment=None,
+                user_id=None,
+                member_id=None,
+                client_session_id=None,
+                request_id=None,
+            ),
+        ),
+        # An expert's notes are about somebody's answer; the verdict stays.
+        (
+            "expert_review",
+            update(ExpertReview.__table__)
+            .where(
+                ExpertReview.created_at < cutoff,
+                or_(ExpertReview.notes.isnot(None), ExpertReview.reviewer_name.isnot(None)),
+            )
+            .values(notes=None, reviewer_name=None),
+        ),
+        # A failure nobody has seen within the retention period has no
+        # occurrences left to explain.
+        ("error_group", delete(ErrorGroup.__table__).where(ErrorGroup.last_seen_at < cutoff)),
+    )
+    for name, statement in steps:
+        try:
+            async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+                result = await db.execute(statement)
+                await db.commit()
+                removed[name] = int(result.rowcount or 0)
+        except Exception:
+            logger.warning("analytics.retention_step_failed table=%s", name, exc_info=True)
+            removed[name] = -1
+
+    # The access trail has its own, longer period (two years by default) and
+    # a floor of one year that its own trigger enforces.
+    audit_days = _audit_retention_days()
+    audit_cutoff = datetime.now(timezone.utc) - timedelta(days=audit_days)
+    try:
+        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+            result = await db.execute(
+                delete(PrivilegedAccess.__table__).where(
+                    PrivilegedAccess.occurred_at < audit_cutoff
+                )
+            )
+            await db.commit()
+            removed["privileged_access"] = int(result.rowcount or 0)
+    except Exception:
+        logger.warning("analytics.retention_step_failed table=privileged_access", exc_info=True)
+        removed["privileged_access"] = -1
     return removed
+
+
+def _audit_retention_days() -> int:
+    """How long the access trail is kept. At least a year, two by default."""
+    import os
+
+    try:
+        days = int(os.getenv("ANALYTICS_AUDIT_RETENTION_DAYS", "") or 730)
+    except ValueError:
+        days = 730
+    return max(366, days)
 
 
 def _timeline(rows: List[Any]) -> List[Dict[str, Any]]:
@@ -3178,8 +3302,11 @@ def _page(limit: Optional[int], offset: Optional[int], default: int, maximum: in
     way rather than each page inventing its own.
     """
     size = _clamp(limit, default, maximum)
-    start = max(0, int(offset or 0))
-    return size, start
+    try:
+        start = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        start = 0
+    return size, min(start, MAX_OFFSET)
 
 
 def _ratio(part: int, whole: int) -> float:
@@ -3198,13 +3325,12 @@ async def engagement_patterns(*, days: int = 30, since: Optional[str] = None, un
     """
     from sqlalchemy import Integer, cast, distinct, extract
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent
 
     window = _window(days, since, until)
     in_window = ActivityEvent.occurred_at.between(window.since, window.until)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         hour = cast(extract("hour", ActivityEvent.occurred_at), Integer)
         by_hour = (
             await db.execute(
@@ -3345,7 +3471,6 @@ async def content_report(*, days: int = 7, limit: int = 20, since: Optional[str]
     each navigation with its path. All of that was going into a column and
     staying there.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent
 
     window = _window(days, since, until)
@@ -3368,7 +3493,7 @@ async def content_report(*, days: int = 7, limit: int = 20, since: Optional[str]
         ).all()
         return [{"value": v, "count": int(n)} for v, n in rows]
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         answered = ActivityEvent.event_type == "qa.answered"
         # FoodScholar reports confidence as a word — "high", "medium", "low" —
         # on some paths and as a number on others. Casting the word to NUMERIC
@@ -3533,14 +3658,13 @@ async def feedback_quality(*, days: int = 30, since: Optional[str] = None, until
     likert and an A/B preference, and an A/B preference can never be negative,
     so preference votes were quietly diluting the complaint rate.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import FeedbackRecord
 
     window = _window(days, since, until)
     in_window = FeedbackRecord.occurred_at.between(window.since, window.until)
     negative = FeedbackRecord.rating_value.in_(_NEGATIVE_VALUES)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         by_kind = (
             await db.execute(
                 select(
@@ -3683,7 +3807,6 @@ async def search_filters(*, days: int = 30, limit: int = 20, since: Optional[str
     """
     from sqlalchemy import String, cast
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import SearchQuery
 
     window = _window(days, since, until)
@@ -3704,7 +3827,7 @@ async def search_filters(*, days: int = 30, limit: int = 20, since: Optional[str
         .scalar_subquery()
     )
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         # One row per key, so a search carrying three facets counts once
         # against each of them.
         #
@@ -3820,7 +3943,6 @@ async def audience_breakdown(*, days: int = 30, since: Optional[str] = None, unt
     """
     from sqlalchemy import distinct, func as sqlfunc
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent
 
     window = _window(days, since, until)
@@ -3844,7 +3966,7 @@ async def audience_breakdown(*, days: int = 30, since: Optional[str] = None, unt
             {"value": v, "events": int(n), "sessions": int(s)} for v, n, s in rows
         ]
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         by_client = await group(db, ActivityEvent.client)
         by_locale = await group(db, ActivityEvent.locale)
 
@@ -3956,13 +4078,12 @@ async def review_summary(*, days: int = 90, since: Optional[str] = None, until: 
     """
     from sqlalchemy import distinct
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ExpertReview
 
     window = _window(days, since, until)
     in_window = ExpertReview.created_at.between(window.since, window.until)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         verdicts = (
             await db.execute(
                 select(ExpertReview.verdict, func.count())
@@ -4145,7 +4266,6 @@ async def session_board(
     from sqlalchemy import distinct, or_
 
     from analytics.noise import felt_failure, real_browser_error
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import (
         ActivityEvent,
         ClientError,
@@ -4288,7 +4408,7 @@ async def session_board(
             )
         )
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         counted = (
             await db.execute(
                 select(func.count(), func.count().filter(~has_device))
@@ -4656,10 +4776,9 @@ def _errors_told_once(errors: List[Any]) -> List[Dict[str, Any]]:
 async def session_device(session_id: str) -> Optional[Dict[str, Any]]:
     """The machine one session ran on, and what broke on it."""
     from analytics.noise import expected_answer_copy, recorder_delivery
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ClientError, ClientSession, UIInteraction, WebVital
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         row = await db.get(ClientSession, session_id)
         errors = (
             (
@@ -4763,7 +4882,6 @@ async def error_groups(
     wrong way round.
     """
     from analytics.noise import recorder_delivery
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ClientError, ErrorGroup
 
     window = _window(days, since, until)
@@ -4781,7 +4899,7 @@ async def error_groups(
     if app:
         filters.append(ErrorGroup.app == app)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         groups = (
             (
                 await db.execute(
@@ -4871,12 +4989,11 @@ async def error_group_detail(fingerprint: str, *, limit: int = 25) -> Optional[D
     logic bug, and for one user a data bug — and those are three different
     afternoons.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ClientError, ErrorGroup
 
     size = _clamp(limit, 25, 100)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         group = await db.get(ErrorGroup, fingerprint)
         if group is None:
             return None
@@ -4937,13 +5054,12 @@ async def set_error_status(
     """Mark a failure acknowledged, resolved or ignored."""
     from sqlalchemy import update
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ErrorGroup
 
     if status not in ERROR_STATUSES:
         raise ValueError(f"status must be one of {', '.join(sorted(ERROR_STATUSES))}")
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         values: Dict[str, Any] = {"status": status}
         if status == "resolved":
             values["resolved_at"] = datetime.now(timezone.utc)
@@ -4963,6 +5079,12 @@ async def set_error_status(
 #: What an error group's status may be. `new` is where everything starts;
 #: a group that recurs after being resolved is moved back to it automatically.
 ERROR_STATUSES = ("new", "acknowledged", "resolved", "ignored")
+
+
+def _safe_example(value: Optional[str]) -> Optional[str]:
+    from schemas import safe_page_path
+
+    return safe_page_path(value)
 
 
 async def click_map(
@@ -4989,7 +5111,6 @@ async def click_map(
     """
     from sqlalchemy import Integer, cast
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import UIInteraction
 
     window = _window(days, since, until)
@@ -5020,7 +5141,7 @@ async def click_map(
         UIInteraction.y_pct.isnot(None),
     ]
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         # Integer division onto the grid. `least` keeps a click at exactly the
         # right or bottom edge inside the last cell instead of one past it.
         col = func.least(cast(UIInteraction.x_pct * cells / 10000, Integer), cells - 1)
@@ -5177,7 +5298,12 @@ async def click_map(
     return {
         **window,
         "path": path,
-        "example_paths": [row[0] for row in examples if row[0]],
+        # Checked again on the way out, so a row stored before the ingest
+        # check existed (a `javascript:` address, another origin) never
+        # reaches the frame the console loads it into.
+        "example_paths": [
+            path for path in (_safe_example(row[0]) for row in examples) if path
+        ],
         "grid": cells,
         "rows": row_cells,
         "areas": [
@@ -5258,14 +5384,13 @@ async def interaction_overview(
     at the top: a page with rage clicks is a page where something looks like it
     should work and does not.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import UIInteraction
 
     window = _window(days, since, until)
     size, start = _page(limit, offset, 25, 100)
     in_window = UIInteraction.occurred_at.between(window.since, window.until)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         pages = (
             await db.execute(
                 select(
@@ -5343,14 +5468,13 @@ async def vitals_report(
     quarters of visits are good. A mean would let a fast desktop majority hide
     a phone minority for whom the page is unusable.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import WebVital
 
     window = _window(days, since, until)
     size = _clamp(limit, 25, 100)
     in_window = WebVital.occurred_at.between(window.since, window.until)
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         def measures(*group):
             return (
                 select(
@@ -5407,6 +5531,34 @@ async def vitals_report(
 
 
 # --------------------------------------------------- feedback in context --
+def _review_id(raw: Any) -> Optional[str]:
+    """An id fit to put in a FoodChat review path, or None.
+
+    Ids here come from untrusted ingest (feedback `target_id`, a session id
+    in `props`). httpx resolves dot segments against the base URL, so an
+    unencoded `../plans/X` aimed the reviewer-signed request somewhere else.
+    Checked for shape, then percent-encoded with nothing left safe.
+    """
+    from urllib.parse import quote
+
+    import context as request_context
+
+    cleaned = request_context.clean_id(str(raw)) if raw is not None else None
+    if not cleaned or cleaned in (".", ".."):
+        return None
+    return quote(cleaned, safe="")
+
+
+async def feedback_record(feedback_id: int) -> Optional[Dict[str, Any]]:
+    """One feedback row, or None. What the context route decides on before it
+    asks any service for the exchange."""
+    from sql import FeedbackRecord
+
+    async with _report_session() as db:
+        row = await db.get(FeedbackRecord, feedback_id)
+    return row.to_dict() if row is not None else None
+
+
 async def feedback_context(feedback_id: int) -> Optional[Dict[str, Any]]:
     """What a piece of feedback was actually about.
 
@@ -5424,11 +5576,10 @@ async def feedback_context(feedback_id: int) -> Optional[Dict[str, Any]]:
     Never raises: a service being down, or a conversation having been pruned,
     returns context with `available: false` and the inbox still renders.
     """
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from exceptions import NotFoundError
     from sql import FeedbackRecord
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         row = await db.get(FeedbackRecord, feedback_id)
     if row is None:
         return None
@@ -5453,8 +5604,15 @@ async def feedback_context(feedback_id: int) -> Optional[Dict[str, Any]]:
             # so every chat rating read "the service did not answer".
             from backend.foodchat import FOODCHAT
 
+            # Any string a client sent as `target_id`. Quoted, so a value
+            # with `../` in it cannot point the reviewer's signed request at
+            # another conversation, plan or service path.
+            message_id = _review_id(row.target_id)
+            if message_id is None:
+                context["reason"] = "This rating does not name a message FoodChat stores."
+                return context
             context["exchange"] = await FOODCHAT.review_get(
-                f"/foodchat/review/messages/{row.target_id}/context"
+                f"/foodchat/review/messages/{message_id}/context"
             )
         elif row.target_type == "qa_answer":
             from backend.foodscholar import FOODSCHOLAR
@@ -5510,7 +5668,11 @@ async def plan_review(plan_id: str) -> Dict[str, Any]:
 
     result: Dict[str, Any] = {"plan_id": plan_id, "available": False, "reason": None, "plan": None}
     try:
-        result["plan"] = await FOODCHAT.review_get(f"/foodchat/review/plans/{plan_id}")
+        safe = _review_id(plan_id)
+        if safe is None:
+            result["reason"] = "Not a plan id."
+            return result
+        result["plan"] = await FOODCHAT.review_get(f"/foodchat/review/plans/{safe}")
     except NotFoundError:
         result["reason"] = (
             "This plan is no longer stored. Plans are kept with their conversation "
@@ -5548,8 +5710,12 @@ async def conversation_transcript(session_id: str) -> Dict[str, Any]:
         "session_id": session_id, "available": False, "reason": None, "transcript": None,
     }
     try:
+        safe = _review_id(session_id)
+        if safe is None:
+            result["reason"] = "Not a conversation id."
+            return result
         result["transcript"] = await FOODCHAT.review_get(
-            f"/foodchat/review/sessions/{session_id}/transcript"
+            f"/foodchat/review/sessions/{safe}/transcript"
         )
     except NotFoundError:
         result["reason"] = (
@@ -5571,6 +5737,37 @@ async def conversation_transcript(session_id: str) -> Dict[str, Any]:
 
 #: FoodChat's own events: what a conversation is made of.
 _CHAT_EVENTS = ("chat.turn", "chat.plan_generated", "chat.plan_saved")
+
+
+async def conversation_owner(session_id: str) -> Dict[str, Any]:
+    """Who a FoodChat conversation belongs to, as far as the record says.
+
+    The account is on FoodChat's rows only once correlated from the gateway's
+    row for the same request, which carries it only for a person who agreed to
+    analytics. `user_id` is set only when exactly one account is on record.
+    """
+    from sql import ActivityEvent
+
+    event = ActivityEvent
+    async with _report_session() as db:
+        events, owners, user_id, guest = (
+            await db.execute(
+                select(
+                    func.count(),
+                    func.count(func.distinct(event.user_id)),
+                    func.max(event.user_id),
+                    func.bool_or(func.coalesce(event.is_guest, False)),
+                ).where(
+                    event.event_type.in_(_CHAT_EVENTS),
+                    event.props["session_id"].astext == str(session_id),
+                )
+            )
+        ).one()
+    return {
+        "events": int(events or 0),
+        "user_id": user_id if int(owners or 0) == 1 else None,
+        "guest": bool(guest),
+    }
 
 #: What a conversations list may be narrowed to, by how it went.
 CONVERSATION_OUTCOMES = ("failed", "plans", "no_plan", "saved", "rated_down")
@@ -5609,7 +5806,6 @@ async def foodchat_conversations(
     from sqlalchemy import case, literal, or_
     from sqlalchemy.dialects.postgresql import aggregate_order_by
 
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import ActivityEvent, FeedbackRecord, LLMUsage
 
     window = _window(days, since, until)
@@ -5633,10 +5829,12 @@ async def foodchat_conversations(
         event.is_guest.is_(True),
         event.occurred_at >= window.since,
     )
+    lookback = window.since - CONVERSATION_LOOKBACK
     unhappy_visits = select(FeedbackRecord.client_session_id).where(
         FeedbackRecord.client_session_id.isnot(None),
         FeedbackRecord.target_type == "chat_message",
         FeedbackRecord.rating_value.in_(_NEGATIVE_VALUES),
+        FeedbackRecord.occurred_at >= lookback,
     )
 
     conv = (
@@ -5673,7 +5871,14 @@ async def foodchat_conversations(
             func.bool_or(event.client_session_id.in_(unhappy_visits)).label("unhappy"),
             func.max(event.user_id).label("user_id"),
         )
-        .where(event.event_type.in_(_CHAT_EVENTS), conversation_id.isnot(None))
+        .where(
+            event.event_type.in_(_CHAT_EVENTS),
+            conversation_id.isnot(None),
+            # Bounded: every page of the list (and every export page) used to
+            # re-aggregate every chat event in the retention period.
+            event.occurred_at >= lookback,
+            event.occurred_at <= window.until,
+        )
         .group_by(conversation_id)
         .subquery("conv")
     )
@@ -5709,7 +5914,7 @@ async def foodchat_conversations(
     if min_turns:
         filters.append(conv.c.turns >= max(1, int(min_turns)))
 
-    async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+    async with _report_session() as db:
         summed = (
             await db.execute(
                 select(
@@ -5946,11 +6151,10 @@ async def complaint_counts(target_type: str, target_ids: List[str]) -> Dict[str,
     wanted = [str(t) for t in target_ids if t]
     if not wanted:
         return {}
-    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import FeedbackRecord
 
     try:
-        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+        async with _report_session() as db:
             rows = (
                 await db.execute(
                     select(
