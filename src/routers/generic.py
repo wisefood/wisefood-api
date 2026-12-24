@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from exceptions import APIException
 
 import context
+from redact import redact_path
 
 log = getLogger(__name__)
 
@@ -184,7 +185,7 @@ def render(
                         f"api.request:{ev}",
                         extra={
                             "method": req.method,
-                            "path": req.url.path,
+                            "path": redact_path(req.url.path),
                             "status": 200,
                             "duration_ms": round(duration, 2),
                             "request_id": rid,
@@ -203,7 +204,7 @@ def render(
                     f"api.api_exception:{ev}",
                     extra={
                         "method": req.method,
-                        "path": req.url.path,
+                        "path": redact_path(req.url.path),
                         "status": exc.status_code,
                         "code": getattr(exc, "code", None),
                         "detail": exc.detail,
@@ -225,7 +226,7 @@ def render(
                     f"api.unexpected:{ev}",
                     extra={
                         "method": req.method,
-                        "path": req.url.path,
+                        "path": redact_path(req.url.path),
                         "duration_ms": round(dur, 2),
                         "request_id": rid,
                     },

@@ -28,6 +28,7 @@ from starlette.datastructures import Headers, MutableHeaders
 
 import context
 import tokencache
+from redact import redact_path
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,7 @@ class RequestContextMiddleware:
                 )
                 logger.info(
                     "platform.maintenance_refused",
-                    extra={"path": scope.get("path"), "sub": self._sub(payload)},
+                    extra={"path": redact_path(scope.get("path") or ""), "sub": self._sub(payload)},
                 )
             finally:
                 context.reset(tokens)
@@ -255,7 +256,7 @@ class RequestContextMiddleware:
                 extra={
                     "request_id": request_id,
                     "method": scope.get("method"),
-                    "path": scope.get("path"),
+                    "path": redact_path(scope.get("path") or ""),
                 },
             )
             raise

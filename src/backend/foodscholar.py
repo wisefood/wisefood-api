@@ -187,7 +187,9 @@ class FoodScholar:
                     preferences_text.append(f"{category}: " + ", ".join([f"{item} ({preference})" for item, preference in items.items()]))
                 context += f" with nutritional preferences: {member_profile.get('nutritional_preferences', {}).get('notes', '')}. Dietary preferences: " + "; ".join(preferences_text)
 
-        logger.debug(context)
+        # Not the text itself: it carries the member's diet, allergies and
+        # preferences, and DEBUG is one environment variable away (GW-16).
+        logger.debug("foodscholar.session_context", extra={"chars": len(context)})
         spec = {
             "session_id": str(uuid.uuid4()),
             "user_context": str(context),
