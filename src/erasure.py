@@ -15,12 +15,16 @@ What is deliberately NOT erased:
   stored ``user_id`` no longer resolves to a person, so the retained row is
   pseudonymous. Callers must tell the user this rather than promising that
   literally everything disappears.
-- ``analytics.*`` rows. They are anonymised in place rather than deleted: the
-  identity columns are nulled, the row survives. Deleting them would silently
-  change aggregates that were already computed and reported — last month's
-  active-user count would drop when someone closes their account today, which
-  is both wrong and impossible to explain. Once the identity is gone the row
-  says only "somebody searched for X", which is not personal data.
+- ``analytics.*`` rows. They are anonymised in place rather than deleted, so
+  aggregates already reported do not change when someone closes their account.
+  Anonymised means more than nulling the account: the rows are PSEUDONYMOUS
+  while anything still links them — a browser session reference the person
+  may have quoted to support, a request id, the address, the text they typed,
+  the pages they were on. So every session the person had is re-keyed to a
+  fresh random reference (one per session, the same across tables, so a visit
+  still counts as one visit and can no longer be found), request ids are
+  dropped, and the address, user agent, typed text, page addresses and error
+  context go. That is also what withdrawing analytics consent does.
 - FoodScholar Q&A sessions, which carry their own Redis TTL and expire on their
   own without an identity to hang from.
 - Langfuse traces of model requests, which live in a separate system this code
@@ -29,6 +33,7 @@ What is deliberately NOT erased:
   says so; do not let a caller claim otherwise.
 """
 import logging
+import secrets
 from typing import Any, Dict
 
 from backend.keycloak import KEYCLOAK_ADMIN_CLIENT
@@ -144,110 +149,95 @@ async def purge_user(
 
 
 async def anonymise_analytics(user_id: str) -> int:
-    """Strip a user's identity from their activity rows, keeping the rows.
+    """Strip a user's identity, and everything that could re-link it, from
+    their activity rows, keeping the rows.
 
-    Also drops the text they typed: a search someone can be identified by is
-    exactly what a free-text query can be. Returns the number of rows touched.
+    Run on erasure ("Erase my data", guest expiry) and on withdrawal of
+    analytics consent: once consent — the only basis for keeping a person's
+    activity attributable — is withdrawn, it must stop being attributable.
 
-    Tolerates the analytics schema not existing — a deployment that has not
-    applied ``schemas/50_analytics.sql`` must still be able to erase an account:
-    each table is its own transaction and a failure is logged, not raised.
+    Steps, each table its own transaction so a missing table (a deployment that
+    has not applied the analytics schema) is logged rather than raised:
+
+    1. Collect every browser session the person had: from rows attributed to
+       them, and from their device rows.
+    2. Rows in those sessions, or attributed to them: identity, typed text,
+       page addresses, error context and request ids are cleared, and the
+       session reference is replaced by a random one (the same replacement in
+       every table, so per-visit counts are unchanged). Device rows lose their
+       address and user agent and are re-keyed the same way.
+    3. Free-text keys inside event `props` go too.
+
+    Returns the number of rows touched.
 
     Not covered: events for this user still sitting in the recorder's queue
     (at most one flush interval, about two seconds) are written after these
     UPDATEs run. The consent cache is invalidated so they land without an
-    identity on this replica; on other replicas the bound is the consent TTL.
+    identity — and so without a session reference — on this replica; on other
+    replicas the bound is the consent TTL.
     """
-    from sqlalchemy import text, update
+    from sqlalchemy import update
 
     from analytics import CONSENT
     from analytics.recorder import _CONDITIONAL_PROP_KEYS, _TEXT_PROP_KEYS
     from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
-    from sql import (
-        ActivityEvent,
-        AnalyticsSetting,
-        ClientError,
-        ClientSession,
-        ExpertReview,
-        FeedbackRecord,
-        LLMUsage,
-        SearchQuery,
-        UIInteraction,
-        WebVital,
-    )
+    from sql import AnalyticsSetting, ExpertReview
 
     # A cached "may attribute" decision would let events already queued for
     # this user be written with their id after the UPDATEs below ran.
     CONSENT.invalidate(user_id)
 
-    # (table, column holding the subject, other columns to clear). Free text a
-    # person typed goes with their identity: a comment can name them as surely
-    # as a column can. reviewer_id on expert_review is kept — it is the audit
-    # trail of who judged what, and is already an opaque subject — but the
-    # human-readable name is not.
-    plan = (
-        (ActivityEvent, "user_id", {"member_id": None, "household_id": None, "roles": None}),
-        (SearchQuery, "user_id", {"member_id": None, "raw_query": None}),
-        (LLMUsage, "user_id", {"member_id": None}),
-        (FeedbackRecord, "user_id", {"member_id": None, "comment": None}),
-        (ExpertReview, "reviewer_id", {"reviewer_name": None}),
-        (AnalyticsSetting, "updated_by", {}),
-        # Real user monitoring. The device row loses its user agent as well as
-        # its identity: a full user agent is a fingerprint that would still
-        # single this person out among a few hundred sessions, which is exactly
-        # what erasure has to prevent. The parsed browser and OS stay, because
-        # "someone was on Safari" identifies nobody.
-        (ClientSession, "user_id", {"member_id": None, "user_agent": None, "ip_prefix": None}),
-        # An error keeps its stack and message — those describe the software,
-        # are already redacted, and are what the group is built from — and
-        # loses everything that points at a person.
-        (ClientError, "user_id", {"member_id": None, "context": {}}),
-        (UIInteraction, "user_id", {}),
-        (WebVital, "user_id", {}),
-    )
+    sessions = await _sessions_of(user_id)
+    # One fresh reference per session. Random rather than derived: a hash of
+    # the old reference could be recomputed by anybody holding it.
+    mapping = {old: f"erased-{secrets.token_hex(12)}" for old in sessions}
+    old_ids = sorted(mapping)
+    new_ids = [mapping[old] for old in old_ids]
+    prop_keys = sorted(_TEXT_PROP_KEYS | _CONDITIONAL_PROP_KEYS)
 
     touched = 0
+    for table, assignments in _ANONYMISE.items():
+        statements = []
+        if old_ids:
+            statements.append((
+                f"UPDATE analytics.{table} AS t SET {assignments}, "
+                "client_session_id = m.new_id "
+                "FROM (SELECT unnest(CAST(:old AS text[])) AS old_id, "
+                "unnest(CAST(:new AS text[])) AS new_id) AS m "
+                "WHERE t.client_session_id = m.old_id",
+                {"old": old_ids, "new": new_ids, "keys": prop_keys},
+            ))
+        statements.append((
+            f"UPDATE analytics.{table} AS t SET {assignments} WHERE t.user_id = :user_id",
+            {"user_id": user_id, "keys": prop_keys},
+        ))
+        touched += await _run(user_id, table, statements)
 
-    # `props` is client-supplied JSON and can hold what someone typed. The
-    # consent path already strips these keys; erasure has to as well, or a
-    # search term survives in the one place nobody thinks to look. Written as
-    # explicit SQL because `jsonb - text[]` is a Postgres operator with no
-    # portable ORM spelling, and run FIRST — after the UPDATE below there is no
-    # user_id left to find these rows by. Keys are bound, not interpolated.
-    try:
-        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
-            await db.execute(
-                text(
-                    "UPDATE analytics.event SET props = props - CAST(:keys AS text[]) "
-                    "WHERE user_id = :user_id AND props IS NOT NULL"
-                ),
-                # The conditional keys go too, unconditionally. On the
-                # recording path a route pattern is kept because it names a
-                # page and not a person; erasure is the stronger promise, and
-                # losing one route pattern for one erased account costs
-                # nothing next to evaluating each value in SQL.
-                {
-                    "keys": sorted(_TEXT_PROP_KEYS | _CONDITIONAL_PROP_KEYS),
-                    "user_id": user_id,
-                },
-            )
-            await db.commit()
-    except Exception:
-        logger.warning(
-            "Erasure %s: event props not stripped", user_id, exc_info=True
-        )
+    # The device rows: keyed by the session itself.
+    device = []
+    if old_ids:
+        device.append((
+            "UPDATE analytics.client_session AS t SET session_id = m.new_id, "
+            "user_id = NULL, member_id = NULL, user_agent = NULL, ip_prefix = NULL "
+            "FROM (SELECT unnest(CAST(:old AS text[])) AS old_id, "
+            "unnest(CAST(:new AS text[])) AS new_id) AS m "
+            "WHERE t.session_id = m.old_id",
+            {"old": old_ids, "new": new_ids},
+        ))
+    device.append((
+        "UPDATE analytics.client_session SET user_id = NULL, member_id = NULL, "
+        "user_agent = NULL, ip_prefix = NULL WHERE user_id = :user_id",
+        {"user_id": user_id},
+    ))
+    touched += await _run(user_id, "client_session", device)
 
-    for model, subject, extra in plan:
+    # Who reviewed and who changed settings: the subject stays where it is the
+    # audit key (reviewer_id), the human-readable name does not.
+    for model, subject, values in (
+        (ExpertReview, "reviewer_id", {"reviewer_name": None}),
+        (AnalyticsSetting, "updated_by", {"updated_by": None}),
+    ):
         table = model.__table__
-        values = dict(extra)
-        # The subject column itself is nulled except where it is the audit key.
-        if model is not ExpertReview:
-            values[subject] = None
-        if not values:
-            continue
-        # One transaction per table: a failure on one (the schema not applied,
-        # say) must not roll back the others, and must not stop the account
-        # deletion that follows.
         try:
             async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
                 result = await db.execute(
@@ -262,4 +252,81 @@ async def anonymise_analytics(user_id: str) -> int:
                 table.name,
                 exc_info=True,
             )
+    return touched
+
+
+#: table -> the SET list that anonymises one of its rows. Column names are
+#: constants; every value is bound. `request_id` goes everywhere: it is the
+#: other way a row is found again (it is printed on error pages and in logs).
+_ANONYMISE = {
+    "event": (
+        "user_id = NULL, member_id = NULL, household_id = NULL, roles = NULL, "
+        "request_id = NULL, props = COALESCE(t.props, '{}'::jsonb) - CAST(:keys AS text[])"
+    ),
+    "search_query": (
+        "user_id = NULL, member_id = NULL, request_id = NULL, "
+        "raw_query = NULL, normalized_query = NULL"
+    ),
+    "llm_usage": "user_id = NULL, member_id = NULL, request_id = NULL",
+    "feedback": "user_id = NULL, member_id = NULL, request_id = NULL, comment = NULL",
+    # An error keeps its message, stack and fingerprint — redacted, and what
+    # the group is built from — and loses the page it happened on, the steps
+    # that led there and the free-form context.
+    "client_error": (
+        "user_id = NULL, member_id = NULL, request_id = NULL, "
+        "context = '{}'::jsonb, breadcrumbs = '[]'::jsonb, url_path = NULL"
+    ),
+    "ui_interaction": "user_id = NULL, page_path = NULL, element_label = NULL",
+    "web_vital": "user_id = NULL",
+}
+
+#: Tables that carry a browser session reference, where a person's sessions
+#: are looked for.
+_SESSION_TABLES = (
+    "event", "search_query", "llm_usage", "feedback",
+    "client_error", "ui_interaction", "web_vital",
+)
+
+
+async def _sessions_of(user_id: str):
+    """Every browser session reference attributed to this person."""
+    from sqlalchemy import text
+
+    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
+
+    found = set()
+    queries = [
+        f"SELECT DISTINCT client_session_id FROM analytics.{table} "
+        "WHERE user_id = :user_id AND client_session_id IS NOT NULL"
+        for table in _SESSION_TABLES
+    ] + ["SELECT session_id FROM analytics.client_session WHERE user_id = :user_id"]
+    for query in queries:
+        try:
+            async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+                rows = (await db.execute(text(query), {"user_id": user_id})).all()
+            found.update(row[0] for row in rows if row[0])
+        except Exception:
+            logger.warning("Erasure %s: sessions not collected from one table", user_id, exc_info=True)
+    return found
+
+
+async def _run(user_id: str, table: str, statements) -> int:
+    """Run one table's statements in one transaction. Never raises."""
+    from sqlalchemy import text
+
+    from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
+
+    touched = 0
+    try:
+        async with POSTGRES_ASYNC_SESSION_FACTORY()() as db:
+            for sql, params in statements:
+                # Only bind what the statement names; asyncpg refuses extras.
+                used = {k: v for k, v in params.items() if f":{k}" in sql}
+                result = await db.execute(text(sql), used)
+                touched += result.rowcount or 0
+            await db.commit()
+    except Exception:
+        logger.warning(
+            "Erasure %s: analytics table %s not anonymised", user_id, table, exc_info=True
+        )
     return touched

@@ -6,17 +6,20 @@ the ledger showed two unrelated rows. Using conversations to test the product
 would have been a third. Asked three times, people stop reading; asked once
 for three things they cannot later separate, the consent is not free.
 
-So it is one question and three purposes:
+So it is one banner and three purposes, each its own answer:
 
 * **service** — running WiseFood at all. The terms row, `service_data_processing`.
 * **analytics** — naming the person on their own activity records.
 * **research** — using their conversations, with identifying details removed,
   to test and evaluate WiseFood's answers. Never to train models.
 
-Accepting the current terms records all three at once, with one version and one
-timestamp. Each of the last two can then be withdrawn, and given again, on its
-own from the profile — and the product works the same without them, which is
-what makes bundling them into one question defensible.
+Accepting the current terms records the service purpose, and the optional two
+only if the person ticked them — each is its own unticked choice on the banner,
+recorded with the same version and timestamp. Bundling them into the terms
+made the consent not freely given (GDPR Art. 7(4)): there was no way to accept
+the service and decline analytics or research. Each of the two can be
+withdrawn, and given again, on its own from the profile, and the product works
+the same without them.
 
 The ledger stays append-only: a withdrawal is its own row kind, and the later
 of a grant and a withdrawal wins. Silence means no for research whatever the
@@ -149,10 +152,10 @@ async def accept_all(
     ip_address: Optional[str],
     purposes: Iterable[str],
 ) -> None:
-    """Record one acceptance of the terms and every purpose it names.
+    """Record one acceptance of the terms and the purposes the person chose.
 
-    One transaction, so the ledger never shows a person who accepted the terms
-    and only some of what the terms said.
+    One transaction, so the ledger shows the terms and the choices made with
+    them as one decision. `purposes` holds only what was ticked.
     """
     from backend.postgres import POSTGRES_ASYNC_SESSION_FACTORY
     from sql import UserConsent
