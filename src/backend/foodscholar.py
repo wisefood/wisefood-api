@@ -6,6 +6,8 @@ import httpx
 import context
 from typing import Any, Dict, Optional
 from main import config
+from backend.upstream import error_for
+from exceptions import GatewayTimeoutError, ServiceUnavailableError
 from api.v1.households import HOUSEHOLD
 from api.v1.household_members import HOUSEHOLD_MEMBER
 import logging
@@ -102,9 +104,22 @@ class FoodScholar:
         """
         client = cls._require_client()
         kwargs["headers"] = cls._headers(kwargs.pop("headers", None))
-        response = await client.request(method, endpoint, **kwargs)
-        response.raise_for_status()
+        try:
+            response = await client.request(method, endpoint, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
+        # FoodScholar's 404/409/422 used to surface as a 500 (GW-12).
+        if response.status_code >= 400:
+            raise error_for("foodscholar", response, label="FoodScholar")
         return response
+
+    @classmethod
+    async def _raise_for_stream(cls, response: httpx.Response) -> None:
+        if response.status_code >= 400:
+            await response.aread()
+            raise error_for("foodscholar", response, label="FoodScholar")
 
     @classmethod
     async def get(
@@ -228,16 +243,21 @@ class FoodScholar:
         """
         client = cls._require_client()
         timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
-        async with client.stream(
-            "POST",
-            "/api/v1/qa/ask/stream",
-            json=payload,
-            timeout=timeout,
-            headers=cls._headers()
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream(
+                "POST",
+                "/api/v1/qa/ask/stream",
+                json=payload,
+                timeout=timeout,
+                headers=cls._headers()
+            ) as response:
+                await cls._raise_for_stream(response)
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
 
     # ------------------------------------------------------------ review --
     @classmethod
@@ -416,16 +436,21 @@ class FoodScholar:
         client = cls._require_client()
         timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
         headers = {**cls._headers(), **(_delegated(delegated_token) or {})}
-        async with client.stream(
-            "POST",
-            f"/api/v1/integrator/sessions/{_seg(session_id)}/chat/stream",
-            json=payload,
-            timeout=timeout,
-            headers=headers,
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream(
+                "POST",
+                f"/api/v1/integrator/sessions/{_seg(session_id)}/chat/stream",
+                json=payload,
+                timeout=timeout,
+                headers=headers,
+            ) as response:
+                await cls._raise_for_stream(response)
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
 
     @classmethod
     async def integrator_run(cls, run_id: str):
@@ -707,16 +732,21 @@ class FoodScholar:
         """
         client = cls._require_client()
         timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
-        async with client.stream(
-            "GET",
-            path,
-            params=params,
-            timeout=timeout,
-            headers=cls._headers({"Accept": "text/event-stream"}),
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream(
+                "GET",
+                path,
+                params=params,
+                timeout=timeout,
+                headers=cls._headers({"Accept": "text/event-stream"}),
+            ) as response:
+                await cls._raise_for_stream(response)
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+        except httpx.TimeoutException as exc:
+            raise GatewayTimeoutError(detail="FoodScholar did not answer in time.") from exc
+        except httpx.RequestError as exc:
+            raise ServiceUnavailableError(detail="FoodScholar is unavailable right now.") from exc
 
 
 

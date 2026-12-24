@@ -31,6 +31,7 @@ import kutils
 import context
 from analytics import RECORDER
 from backend.foodscholar import FOODSCHOLAR
+from backend.upstream import UpstreamHTTPError
 from budget import deny_guests, guest_budget
 from api.v1.households import HOUSEHOLD
 from api.v1.household_members import HOUSEHOLD_MEMBER
@@ -619,7 +620,7 @@ class GuideExportBody(BaseModel):
     )
 
 
-def _guide_export_error(exc: httpx.HTTPStatusError) -> Exception:
+def _guide_export_error(exc) -> Exception:
     """FoodScholar's 400/404/409 as the same status here, instead of a 500."""
     try:
         detail = exc.response.json().get("detail")
@@ -647,7 +648,7 @@ async def enqueue_guide_export(
         return await FOODSCHOLAR.enqueue_guide_export(
             guide_urn, body.model_dump() if body else {}
         )
-    except httpx.HTTPStatusError as exc:
+    except (UpstreamHTTPError, httpx.HTTPStatusError) as exc:
         raise _guide_export_error(exc) from exc
 
 
@@ -659,7 +660,7 @@ async def enqueue_guide_export(
 async def get_guide_export_status(request: Request, guide_urn: str):
     try:
         return await FOODSCHOLAR.get_guide_export_status(guide_urn)
-    except httpx.HTTPStatusError as exc:
+    except (UpstreamHTTPError, httpx.HTTPStatusError) as exc:
         raise _guide_export_error(exc) from exc
 
 
@@ -672,7 +673,7 @@ async def download_guide_export(request: Request, guide_urn: str):
     """The finished workbook, passed through as bytes with its file name."""
     try:
         upstream = await FOODSCHOLAR.download_guide_export(guide_urn)
-    except httpx.HTTPStatusError as exc:
+    except (UpstreamHTTPError, httpx.HTTPStatusError) as exc:
         raise _guide_export_error(exc) from exc
 
     headers = {"Cache-Control": "no-store"}
