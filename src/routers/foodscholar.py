@@ -124,7 +124,10 @@ async def search_summarize(request: Request, body: SummarizeRequest):
 
 @router.post(
     "/enrich/article",
-    dependencies=[Depends(auth()), Depends(deny_guests)],
+    # An LLM run over an article, written into the catalog: console work, like
+    # every other enrichment route (GW-10). "Not a guest" let any registered
+    # (or freshly claimed) account spend the budget.
+    dependencies=[Depends(auth("admin,expert"))],
 )
 @render()
 async def enrich_article(request: Request, body: ArticleInput):
@@ -554,7 +557,8 @@ async def get_guideline_storage(request: Request, artifact_uuid: str):
 
 @router.post(
     "/guidelines/extract/{artifact_uuid}",
-    dependencies=[Depends(auth()), Depends(deny_guests)],
+    # Extraction runs a model over every page of a PDF (GW-10).
+    dependencies=[Depends(auth("admin,expert"))],
 )
 @render()
 async def enqueue_guideline_extraction(
@@ -586,7 +590,9 @@ async def get_guideline_extraction_status(request: Request, artifact_uuid: str):
 
 @router.post(
     "/guidelines/import/{artifact_uuid}",
-    dependencies=[Depends(auth()), Depends(deny_guests)],
+    # Writes extracted rules into a published guide with FoodScholar's own
+    # service account: expert content, expert roles (GW-10).
+    dependencies=[Depends(auth("admin,expert"))],
 )
 @render()
 async def import_guidelines(
