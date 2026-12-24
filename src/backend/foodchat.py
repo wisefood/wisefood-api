@@ -1,5 +1,3 @@
-import hashlib
-import hmac
 import logging
 import os
 import re
@@ -220,8 +218,9 @@ class FoodChat:
         expires = int(time.time()) + cls.ASSERTION_TTL_SECONDS
         # The separator is inside the signed payload, so a member id containing
         # a dot cannot be shifted into the expiry field and re-signed.
-        payload = f"{member_id}|{expires}".encode()
-        digest = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+        from identity_assertion import sign
+
+        digest = sign(secret, f"{member_id}|{expires}")
         return f"{member_id}.{expires}.{digest}"
 
     #: Who a review read is signed as. FoodChat's review routes read what no
@@ -250,7 +249,14 @@ class FoodChat:
         member_id = cls.REVIEWER if reviewer else cls._member_from(endpoint, kwargs)
         # The correlation id rides on every call, signed assertion or not, so
         # FoodChat's lines for this turn carry the same id as the gateway's.
-        headers = {**context.outbound_headers(), **(kwargs.pop("headers", None) or {})}
+        import identity_assertion
+
+        # Identity headers are minted here only (RW-2): any identity name in
+        # `headers=` is dropped before the signed member assertion is added.
+        headers = {
+            **context.outbound_headers(),
+            **identity_assertion.without_identity(kwargs.pop("headers", None)),
+        }
         if secret and member_id:
             headers[cls.ASSERTION_HEADER] = cls._sign_member(member_id, secret)
         if headers:

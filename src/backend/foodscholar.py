@@ -79,10 +79,18 @@ class FoodScholar:
         """Headers for a downstream call: the correlation id, plus the caller's.
 
         FoodScholar receives identity in the request body (`user_id`,
-        `member_id`), not in a header, so this carries only the correlation id —
-        enough for FoodScholar's log lines to join ours.
+        `member_id`). With FOODSCHOLAR_ASSERTION_SECRET set, the same identity
+        also goes out signed in X-WiseFood-Identity (GW-7), so FoodScholar can
+        check the body against it. No identity header name is ever taken from
+        `supplied` (RW-2).
         """
-        return {**context.outbound_headers(), **(supplied or {})}
+        import identity_assertion
+
+        return {
+            **context.outbound_headers(),
+            **identity_assertion.without_identity(supplied),
+            **identity_assertion.header_for("foodscholar", "FOODSCHOLAR_ASSERTION_SECRET"),
+        }
 
     @classmethod
     async def _request(cls, method: str, endpoint: str, **kwargs) -> httpx.Response:

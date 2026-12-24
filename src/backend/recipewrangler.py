@@ -139,10 +139,26 @@ class RecipeWrangler:
         # Forward who is asking. RecipeWrangler authenticates nobody; it
         # trusts this service to have done so. The correlation id rides along
         # so RecipeWrangler's log lines for this call carry the same id as ours.
-        forwarded = {**cls.identity_headers(CURRENT_TOKEN_PAYLOAD.get()),
-                     **context.outbound_headers()}
+        #
+        # Identity is built here and only here, from the verified token: an
+        # identity header name in `headers=` from anywhere else is dropped, and
+        # the token's values always win (RW-2). With
+        # RECIPEWRANGLER_ASSERTION_SECRET set, the same identity also goes out
+        # signed in X-WiseFood-Identity (GW-7).
+        import identity_assertion
+
+        forwarded = {
+            **identity_assertion.without_identity(kwargs.get('headers')),
+            **context.outbound_headers(),
+            **cls.identity_headers(CURRENT_TOKEN_PAYLOAD.get()),
+            **identity_assertion.header_for(
+                "recipewrangler", "RECIPEWRANGLER_ASSERTION_SECRET"
+            ),
+        }
         if forwarded:
-            kwargs['headers'] = {**forwarded, **(kwargs.get('headers') or {})}
+            kwargs['headers'] = forwarded
+        else:
+            kwargs.pop('headers', None)
 
         try:
             response = await cls._client.request(method, endpoint, **kwargs)
