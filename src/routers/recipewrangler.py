@@ -6,10 +6,15 @@ import logging
 from auth import auth, _extract_roles
 from backend.recipewrangler import RECIPEWRANGLER
 from budget import guest_budget
-from exceptions import AuthorizationError
+from exceptions import APIException, AuthorizationError
 from schemas import (
     CatalogSearchRequest,
+    RecipeAdaptAnalysedRequest,
     RecipeAdaptSimulateRequest,
+    AdaptationGoal,
+    AdaptationMode,
+    MemberDiet,
+    RecipeSimulationRequest,
     RecipeAdaptSimulateResponse,
     RecipeAdaptSuggestionsRequest,
     RecipeAdaptSuggestionsResponse,
@@ -410,31 +415,108 @@ async def recipe_adaptation(
     recipe_id: str,
     request: Request,
     region: RecipeRegionEnum,
-    mode: Literal["nutrition", "sustainability", "combined"] = Query("nutrition"),
+    mode: Optional[AdaptationMode] = Query(None, description="Default `nutrition`. Not with `goals`."),
+    goals: Optional[List[AdaptationGoal]] = Query(None, description="What to improve: nutrition, sustainability and/or cost (cheaper). Repeat the parameter. Replaces `mode`."),
     allergens: List[str] = Query(default=[], description="Member allergens; no swap may contain them. Repeat the parameter."),
-    diet: Optional[Literal["vegan", "vegetarian", "pescatarian"]] = Query(default=None),
+    diet: Optional[MemberDiet] = Query(default=None),
     cost: Literal["any", "same", "cheaper"] = Query("any", description="Budget limit: any, keep the same cost, or make it cheaper."),
     time: Literal["any", "same", "faster"] = Query("any", description="Cooking-time limit: any, no longer than now, or faster."),
 ):
-    """One adaptation of the recipe for a goal and region (nutrition,
-    sustainability or combined) under the user's budget and time limits, in
-    the same row shape for every goal. The answer may be `pending` with
-    `retry_after_seconds`: the UI asks again.
+    """One adaptation of the recipe for the member's goals and region, under
+    their budget and time limits, in the same row shape for every goal. Goals
+    are any of nutrition, sustainability and cost; with cost the swap is
+    cheaper and a goal left out does not get worse. The answer may be
+    `pending` with `retry_after_seconds`: the UI asks again.
 
     Passed through untouched: the shape is the recipe backend's
     `AdaptationResponse`, whose nested parts differ per mode, so a gateway
     schema would only drop fields the UI reads. With allergens or a diet the
     backend never serves a stored row unchecked.
     """
+    if goals and mode:
+        raise APIException(status_code=422, detail="send goals or mode, not both", code="recipewrangler/goals_and_mode",
+                           extra={"title": "RequestValidationError"})
     return await RECIPEWRANGLER.get_adaptation(
         recipe_id=recipe_id,
-        mode=mode,
+        mode=None if goals else (mode or "nutrition"),
+        goals=goals or None,
         region=region.value,
         allergens=allergens,
         diet=diet,
         cost=cost,
         time=time,
     )
+
+
+@router.post(
+    "/recipes/adapt",
+    dependencies=[Depends(auth()), Depends(guest_budget("search"))],
+)
+@render()
+async def adapt_analysed_recipe(payload: RecipeAdaptAnalysedRequest, request: Request):
+    """Improve a member's own recipe: the same answer as
+    `GET /recipes/{id}/adaptations`, from the unchanged POST /recipes/profile
+    response the member got for it. Computed in the request (tens of seconds),
+    nothing is saved. 409 `profile_outdated`: analyse the recipe again.
+    """
+    return await RECIPEWRANGLER.adapt_analysed(payload.model_dump(mode="json", exclude_none=True))
+
+
+@router.get(
+    "/recipes/{recipe_id}/simulate",
+    dependencies=[Depends(auth()), Depends(guest_budget("simulate"))],
+)
+@render()
+async def recipe_simulation_options(recipe_id: str, request: Request, region: RecipeRegionEnum):
+    """Start of "Try your own swaps": the recipe's lines (main ingredient first,
+    flags for the line costing the most Nutri-Score points and the one with the
+    most CO2e) and the baseline nutrition and CO2e per serving."""
+    return await RECIPEWRANGLER.simulation_options(recipe_id=recipe_id, region=region.value)
+
+
+@router.get(
+    "/recipes/{recipe_id}/simulate/foods",
+    dependencies=[Depends(auth()), Depends(guest_budget("simulate"))],
+)
+@render()
+async def recipe_simulation_foods(
+    recipe_id: str,
+    request: Request,
+    region: RecipeRegionEnum,
+    position: int = Query(..., description="The line to replace, from GET /simulate."),
+    q: str = Query("", max_length=80, description="Words that must all appear in the food's name."),
+    limit: int = Query(30, ge=1, le=100),
+    allergens: List[str] = Query(default=[], description="Member allergens; foods with them are left out."),
+    diet: Optional[MemberDiet] = Query(default=None),
+):
+    """Foods that may replace one line, our own suggestions first. Called as the member types."""
+    return await RECIPEWRANGLER.simulation_foods(
+        recipe_id=recipe_id, region=region.value, position=position, q=q, limit=limit, allergens=allergens, diet=diet,
+    )
+
+
+@router.post(
+    "/recipes/{recipe_id}/simulate",
+    dependencies=[Depends(auth()), Depends(guest_budget("simulate"))],
+)
+@render()
+async def recipe_simulation(recipe_id: str, payload: RecipeSimulationRequest, request: Request):
+    """Nutrition and CO2e per serving before and after the member's own edits
+    (swap, grams, remove), a cost verdict and allergen or diet warnings. Not a
+    recommendation; nothing is saved."""
+    return await RECIPEWRANGLER.simulate(recipe_id=recipe_id, payload=payload.model_dump(mode="json"))
+
+
+@router.post(
+    "/recipes/{recipe_id}/simulate/recipe",
+    dependencies=[Depends(auth()), Depends(guest_budget("simulate"))],
+)
+@render()
+async def recipe_simulation_recipe(recipe_id: str, payload: RecipeSimulationRequest, request: Request):
+    """The recipe after the member's edits: title, lines (`changed_lines` marks
+    the edited ones), steps (`steps_rewritten` says whether a model adjusted
+    them) and the recipe's time."""
+    return await RECIPEWRANGLER.simulated_recipe(recipe_id=recipe_id, payload=payload.model_dump(mode="json"))
 
 
 # ---------------------------------------------------------------------------

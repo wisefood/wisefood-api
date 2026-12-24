@@ -64,7 +64,16 @@ def test_client_sends_no_restriction_when_there_is_none(monkeypatch):
     assert seen["params"] == {"mode": "sustainability", "region": "EU"}
 
 
-def test_the_retired_cost_and_time_modes_are_refused():
+def test_mode_takes_every_backend_mode_and_goals_are_accepted():
     route = _route()
-    mode = next(p for p in route.dependant.query_params if p.name == "mode")
-    assert set(mode.field_info.annotation.__args__) == {"nutrition", "sustainability", "combined"}
+    params = {p.name: p for p in route.dependant.query_params}
+    mode = params["mode"].field_info.annotation
+    modes = set(next(a for a in mode.__args__ if a is not type(None)).__args__)
+    assert modes == {"nutrition", "sustainability", "combined", "cost", "nutrition_cost", "sustainability_cost"}
+    assert "goals" in params
+
+
+def test_client_sends_goals_instead_of_mode(monkeypatch):
+    client, seen = _client(monkeypatch)
+    asyncio.run(client.get_adaptation("r1", mode=None, goals=["nutrition", "cost"], region="IE", allergens=[], diet=None, cost="any", time="any"))
+    assert seen["params"] == {"goals": ["nutrition", "cost"], "region": "IE"}
