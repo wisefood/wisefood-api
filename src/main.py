@@ -183,6 +183,12 @@ class Config:
         self.settings["GUEST_EMAIL_DOMAIN"] = os.getenv(
             "GUEST_EMAIL_DOMAIN", "guests.wisefood.gr"
         )
+        # A claimed guest must verify its email before it can sign in again
+        # (Keycloak's VERIFY_EMAIL required action). Off only for a realm
+        # without working mail.
+        self.settings["GUEST_CLAIM_REQUIRE_EMAIL_VERIFICATION"] = (
+            os.getenv("GUEST_CLAIM_REQUIRE_EMAIL_VERIFICATION", "true").lower() == "true"
+        )
         self.settings["GUEST_REAPER_INTERVAL_SECONDS"] = int(
             os.getenv("GUEST_REAPER_INTERVAL_SECONDS", 600)
         )

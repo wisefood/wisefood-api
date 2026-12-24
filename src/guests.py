@@ -330,6 +330,13 @@ def _claim_in_keycloak(
     # (1) Identity and credentials. The realm registers email as username, so
     # the username moves too — leaving `guest-<hex>` behind would also leave a
     # permanent account matching the reaper's username guard.
+    #
+    # VERIFY_EMAIL as a required action (GW-15): the account cannot sign in
+    # again until the address is proven through Keycloak's own verification
+    # flow. The claim already signs the guest's tab out and sends it to the
+    # login page, which is exactly where Keycloak asks for that proof. Someone
+    # who types another person's address gets an account they cannot use
+    # (and the real owner can still take it over with a password reset).
     identity = {
         "username": email,
         "email": email,
@@ -337,6 +344,8 @@ def _claim_in_keycloak(
         **({"firstName": first_name.strip()} if first_name.strip() else {}),
         **({"lastName": last_name.strip()} if last_name.strip() else {}),
     }
+    if config.settings.get("GUEST_CLAIM_REQUIRE_EMAIL_VERIFICATION", True):
+        identity["requiredActions"] = ["VERIFY_EMAIL"]
     admin.update_user(user_id, identity)
     admin.set_user_password(user_id, password, temporary=False)
 

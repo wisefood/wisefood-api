@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 import kutils
 from auth import auth
+from budget import ip_rate_limit
 from exceptions import DataError, InternalError
 from routers.generic import render
 from schemas import (
@@ -197,14 +198,20 @@ async def api_record_my_consent(
 
 @router.post(
     "/me/claim",
-    dependencies=[Depends(auth())],
+    dependencies=[
+        Depends(auth()),
+        # Each claim writes an identity into Keycloak and asks it to send a
+        # mail: throttled per client address (GW-15), and per account below.
+        Depends(ip_rate_limit("guest_claim", limit=5, window_seconds=3600)),
+    ],
     summary="Turn the current guest account into a permanent one",
     description=(
         "Keep a guest session as a real account. Nothing is copied or moved: "
         "a guest is already a Keycloak user, so the same account gains an "
         "email and a password and stops expiring, and every meal plan, chat "
         "and household setting stays exactly where it is. The email is left "
-        "unverified and Keycloak is asked to send its verification mail. "
+        "unverified and Keycloak is asked to send its verification mail; "
+        "the account cannot sign in again until the address is verified. "
         "The household keeps its guest placeholder names until the person "
         "signs in again: it is flagged `metadata.onboarding = \"pending\"` so "
         "the console runs the setup wizard once (`household_setup_pending` in "
@@ -218,9 +225,16 @@ async def api_claim_guest_account(request: Request, body: GuestClaim):
     """Upgrade the caller's own guest account. The user id comes from the
     token's `sub`, never from the body — this must never be able to claim
     somebody else's session."""
+    from budget import incr_counter
+    from exceptions import RateLimitError
     from guests import claim_guest
 
     user_id = kutils.current_user(request)["sub"]
+    if await incr_counter(f"ratelimit:guest_claim_user:{user_id}", 3600) > 5:
+        raise RateLimitError(
+            detail="Too many attempts to keep this account. Please try again later.",
+            retry_after=3600,
+        )
     return await claim_guest(
         user_id,
         email=body.email,

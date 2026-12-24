@@ -127,6 +127,19 @@ class TestTheUpgrade:
         result = await claim(email="  Ana@Example.ORG  ")
         assert result["email"] == "ana@example.org"
 
+    @pytest.mark.asyncio
+    async def test_the_account_cannot_sign_in_until_the_email_is_verified(self, admin):
+        """GW-15: typing someone else's address must not yield a usable
+        account. Keycloak asks for the proof on the next sign-in."""
+        await claim()
+        assert admin.updates[0]["requiredActions"] == ["VERIFY_EMAIL"]
+
+    @pytest.mark.asyncio
+    async def test_verification_can_be_switched_off_for_a_realm_without_mail(self, admin, monkeypatch):
+        monkeypatch.setitem(main.config.settings, "GUEST_CLAIM_REQUIRE_EMAIL_VERIFICATION", False)
+        await claim()
+        assert "requiredActions" not in admin.updates[0]
+
 
 class TestTheOrderOfWrites:
     """Failure must fall backwards into "still a guest", never forwards."""
@@ -243,3 +256,30 @@ class TestTheGuards:
         admin.users_with_email = [{"id": "user-1"}]
         await claim()
         assert "guest" not in admin.roles
+
+
+class TestThrottling:
+    """GW-15: the claim was unthrottled."""
+
+    def test_claims_are_limited_per_address_and_per_account(self, admin, monkeypatch):
+        from backend.redis import REDIS
+        from tests.gateway_stubs import bearer, call, main_app, stub_auth, token_for
+
+        stub_auth(monkeypatch)
+        store = {}
+
+        def incr(key, ttl):
+            store[key] = store.get(key, 0) + 1
+            return store[key]
+
+        monkeypatch.setattr(REDIS, "incr_with_ttl", incr)
+        monkeypatch.setenv("RATE_LIMIT_GUEST_CLAIM", "100")
+        statuses = []
+        for i in range(6):
+            response = call(main_app(), "POST", "/api/v1/users/me/claim",
+                            json={"email": f"ana{i}@example.org", "password": "a-long-enough-password"},
+                            headers={**bearer(token_for("user-1", roles=["guest"])),
+                                     "X-Forwarded-For": f"198.51.100.{i}"})
+            statuses.append(response.status_code)
+        assert statuses[-1] == 429
+        assert any(key.startswith("ratelimit:guest_claim:") for key in store)
