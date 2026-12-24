@@ -39,7 +39,12 @@ def _raise_for_upstream(response: httpx.Response) -> None:
                 code = err.get("code")
             if not detail and body.get("detail") is not None:
                 raw = body.get("detail")
-                detail = raw if isinstance(raw, str) else str(raw)
+                if isinstance(raw, dict) and raw.get("code"):
+                    # /simulate refusals: {code, message, reason}. The UI acts on the code.
+                    detail = str(raw.get("message") or raw["code"])
+                    code = f"recipewrangler/{raw['code']}"
+                else:
+                    detail = raw if isinstance(raw, str) else str(raw)
     except Exception:
         detail = (response.text or "")[:300]
     raise APIException(
@@ -550,15 +555,18 @@ class RecipeWrangler:
     async def get_adaptation(
         cls,
         recipe_id: str,
-        mode: str,
+        mode: Optional[str],
         region: str,
         allergens: Optional[List[str]] = None,
         diet: Optional[str] = None,
         cost: str = "any",
         time: str = "any",
+        goals: Optional[List[str]] = None,
     ):
-        """One adaptation row (goal nutrition, sustainability or combined), under the user's budget and time limits."""
-        params: Dict[str, Any] = {"mode": mode, "region": region}
+        """One adaptation row, under the user's budget and time limits. `goals` (nutrition, sustainability
+        and/or cost) replaces `mode`; the backend refuses both at once."""
+        params: Dict[str, Any] = {"goals": list(goals)} if goals else {"mode": mode}
+        params["region"] = region
         if allergens:
             params["allergens"] = list(allergens)  # httpx repeats list params
         if diet:
@@ -573,5 +581,47 @@ class RecipeWrangler:
             params=params,
             timeout=120.0,  # a live nutrition run takes 18-60 s
         )
+
+    @classmethod
+    async def adapt_analysed(cls, payload: Dict[str, Any]):
+        """The adaptation of a member's own recipe from its /profile response; computed in the request, nothing saved."""
+        return await cls.post("/api/v1/recipes/adapt", json=payload, timeout=180.0)
+
+    @classmethod
+    async def simulation_options(cls, recipe_id: str, region: str):
+        """/simulate start: the recipe's lines with flags and the baseline numbers."""
+        # the first call after a backend restart loads the food data (30-60 s on a cold cache)
+        return await cls.get(f"/api/v1/recipes/{recipe_id}/simulate", params={"region": region}, timeout=180.0)
+
+    @classmethod
+    async def simulation_foods(
+        cls,
+        recipe_id: str,
+        region: str,
+        position: int,
+        q: str = "",
+        limit: int = 30,
+        allergens: Optional[List[str]] = None,
+        diet: Optional[str] = None,
+    ):
+        """Foods that may replace the line at `position`, filtered by the words of `q`."""
+        params: Dict[str, Any] = {"region": region, "position": position, "limit": limit}
+        if q:
+            params["q"] = q
+        if allergens:
+            params["allergens"] = list(allergens)
+        if diet:
+            params["diet"] = diet
+        return await cls.get(f"/api/v1/recipes/{recipe_id}/simulate/foods", params=params, timeout=180.0)
+
+    @classmethod
+    async def simulate(cls, recipe_id: str, payload: Dict[str, Any]):
+        """Before and after a member's own edits, with cost verdict and allergen or diet warnings."""
+        return await cls.post(f"/api/v1/recipes/{recipe_id}/simulate", json=payload, timeout=120.0)
+
+    @classmethod
+    async def simulated_recipe(cls, recipe_id: str, payload: Dict[str, Any]):
+        """The recipe card after a member's edits; the steps may be rewritten by a hosted model."""
+        return await cls.post(f"/api/v1/recipes/{recipe_id}/simulate/recipe", json=payload, timeout=120.0)
 
 RECIPEWRANGLER = RecipeWrangler.get_client()

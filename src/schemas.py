@@ -1361,6 +1361,55 @@ class RecipeAdaptSimulateRequest(BaseModel):
     swap: RecipeAdaptSwapInput
 
 
+AdaptationGoal = Literal["nutrition", "sustainability", "cost"]
+AdaptationMode = Literal["nutrition", "sustainability", "combined", "cost", "nutrition_cost", "sustainability_cost"]
+MemberDiet = Literal["vegan", "vegetarian", "pescatarian"]
+
+
+class RecipeAdaptAnalysedRequest(BaseModel):
+    """Adapt a recipe the catalogue does not hold (a member's own), from the
+    unchanged response of POST /recipes/profile for the same region.
+
+    Passed through to the recipe backend, which checks the analysis against
+    its food data: 409 `profile_outdated` when that changed since, 422
+    `analysis_incomplete` or `analysed_for_another_region`. Send `goals` or
+    `mode`, not both.
+    """
+    model_config = ConfigDict(extra="forbid")
+    goals: Optional[List[AdaptationGoal]] = Field(default=None, min_length=1, description="What to improve: nutrition, sustainability and/or cost (cheaper).")
+    mode: Optional[AdaptationMode] = None
+    region: RecipeRegionEnum
+    allergens: List[str] = Field(default_factory=list, description="Member allergens; no swap may contain them.")
+    diet: Optional[MemberDiet] = None
+    cost: Literal["any", "same", "cheaper"] = "any"
+    time: Literal["any", "same", "faster"] = "any"
+    analysis: Dict[str, Any] = Field(..., description="The unchanged POST /recipes/profile response.")
+
+    @model_validator(mode="after")
+    def _goals_or_mode(self):
+        if self.goals is not None and self.mode is not None:
+            raise ValueError("send goals or mode, not both")
+        return self
+
+
+class RecipeSimulationEdit(BaseModel):
+    """One edit a member makes to a recipe line in /simulate."""
+    model_config = ConfigDict(extra="forbid")
+    position: int
+    op: Literal["swap", "grams", "remove"]
+    candidate_id: Optional[str] = Field(default=None, description="For 'swap': a food from GET /simulate/foods.")
+    weight_g: Optional[float] = Field(default=None, ge=0, description="New grams; a swap keeps the old weight when omitted.")
+
+
+class RecipeSimulationRequest(BaseModel):
+    """A member's own edits to a recipe, for /simulate and /simulate/recipe. Nothing is saved."""
+    model_config = ConfigDict(extra="forbid")
+    region: RecipeRegionEnum
+    edits: List[RecipeSimulationEdit] = Field(default_factory=list)
+    allergens: List[str] = Field(default_factory=list, description="Member allergens; a swap that adds one is reported, not blocked.")
+    diet: Optional[MemberDiet] = None
+
+
 class RecipeAdaptSimulateResponse(BaseModel):
     """Simulated swap outcome; recipe-backend payload passes through."""
     recipe_id: str
