@@ -40,6 +40,10 @@ import time
 from typing import Any, Dict, Mapping, Optional
 
 HEADER = "X-WiseFood-Identity"
+#: The FoodScholar assertion riding on a FoodChat call. FoodChat calls
+#: FoodScholar for nutrition turns on the member's behalf and forwards this
+#: verbatim, so FoodScholar can verify who it is answering.
+FOODSCHOLAR_VIA_FOODCHAT_HEADER = "X-WiseFood-Identity-FoodScholar"
 VERSION = "v1"
 TTL_SECONDS = 300
 
@@ -54,6 +58,7 @@ IDENTITY_HEADER_NAMES = frozenset(
         "x-user-roles",
         "x-user-email",
         "x-wisefood-identity",
+        "x-wisefood-identity-foodscholar",
         "x-wisefood-member",
         "x-wisefood-roles",
     }
@@ -122,6 +127,25 @@ def header_for(audience: str, secret_env: str) -> Dict[str, str]:
             secret=secret,
         )
     }
+
+
+def header_for_subject(
+    audience: str,
+    secret_env: str,
+    *,
+    sub: str,
+    roles=(),
+    member: Optional[str] = None,
+) -> Dict[str, str]:
+    """An assertion for a named subject, with no token in flight.
+
+    Only for the gateway's own work on that subject's behalf, such as erasing
+    an account from the background guest reaper. {} without the secret.
+    """
+    secret = _secret(secret_env)
+    if not secret or not sub:
+        return {}
+    return {HEADER: build(audience, sub=sub, roles=roles, member=member, secret=secret)}
 
 
 def without_identity(headers: Optional[Mapping[str, Any]]) -> Dict[str, Any]:

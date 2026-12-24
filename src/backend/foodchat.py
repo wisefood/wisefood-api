@@ -266,6 +266,17 @@ class FoodChat:
         }
         if secret and member_id:
             headers[cls.ASSERTION_HEADER] = cls._sign_member(member_id, secret)
+        # For FoodChat to forward to FoodScholar unchanged: the same signed
+        # identity the gateway sends FoodScholar directly (aud "foodscholar",
+        # member only once checked). Only with FOODSCHOLAR_ASSERTION_SECRET set
+        # and a user token in flight.
+        foodscholar = identity_assertion.header_for(
+            "foodscholar", "FOODSCHOLAR_ASSERTION_SECRET"
+        )
+        if foodscholar:
+            headers[identity_assertion.FOODSCHOLAR_VIA_FOODCHAT_HEADER] = foodscholar[
+                identity_assertion.HEADER
+            ]
         if headers:
             kwargs["headers"] = headers
 
