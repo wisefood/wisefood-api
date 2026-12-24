@@ -1142,6 +1142,44 @@ class WebVital(Base):
     device_type = mapped_column(String(16), nullable=True)
 
 
+class PrivilegedAccess(Base):
+    """One privileged read or change: who, what, on which target, when.
+
+    DDL in schemas/53_analytics_privileged_access.sql. Append-only there (an
+    UPDATE trigger refuses), never consent-stripped and outside the activity
+    retention: it is the accountability record for access to other people's
+    data, not activity data. See `analytics.audit`.
+    """
+
+    __tablename__ = "privileged_access"
+    __table_args__ = {"schema": "analytics"}
+
+    id = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    occurred_at = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+    actor_id = mapped_column(String(100), nullable=True)
+    actor_roles = mapped_column(ARRAY(Text), nullable=True)
+    action = mapped_column(String(64), nullable=False)
+    target_type = mapped_column(String(32), nullable=True)
+    target_id = mapped_column(String(255), nullable=True)
+    request_id = mapped_column(String(64), nullable=True)
+    props = mapped_column(JSONB, nullable=False, default=dict)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "occurred_at": self.occurred_at.isoformat() if self.occurred_at else None,
+            "user_id": self.actor_id,
+            "roles": list(self.actor_roles or []),
+            "event_type": self.action,
+            "target_type": self.target_type,
+            "target_id": self.target_id,
+            "request_id": self.request_id,
+            "props": self.props or {},
+        }
+
+
 # --- Inactivity reminders -----------------------------------------------------
 #
 # DDL lives in schemas/70_notifications.sql; these models must track that file.

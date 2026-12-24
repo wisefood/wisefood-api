@@ -655,8 +655,22 @@ class ActivityRecorder:
         occurred_at: Optional[datetime] = None,
         identity: Optional[Dict[str, Any]] = None,
         inherit_route: bool = True,
+        _audited: bool = False,
     ) -> None:
         """Record one activity. Never raises, never blocks, never does I/O."""
+        # A privileged act (an expert reading a session, an admin changing a
+        # switch) also goes to the access trail, which no pause, app switch,
+        # capture flag or the actor's own consent can turn off. Only from the
+        # gateway's own code: a service on the signed channel passes
+        # `identity`, and is not allowed to mint these (see the router).
+        if identity is None and not _audited:
+            try:
+                from analytics import audit
+
+                if audit.is_privileged(event_type):
+                    audit.record_soon(event_type, props=props)
+            except Exception:
+                logger.debug("analytics.privileged_trail_failed", exc_info=True)
         try:
             # The request context knows the route being served. For an event
             # the gateway itself observes mid-request that is the event's
