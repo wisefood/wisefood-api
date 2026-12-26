@@ -128,24 +128,25 @@ class _SlowCallLimiter:
         return _env_int("RW_SLOW_CALLS_PER_USER", 3)
 
     @asynccontextmanager
-    async def slot(self, caller: str, wait_seconds: float = 10.0):
+    async def slot(
+        self,
+        caller: str,
+        wait_seconds: float = 10.0,
+        *,
+        own_detail: str = "You already have recipe adaptations in progress. "
+                          "Please wait for them to finish.",
+        busy_detail: str = "Recipe adaptation is busy right now. Please try again in a moment.",
+    ):
         from exceptions import RateLimitError
 
         deadline = time.monotonic() + wait_seconds
         while True:
             if self.by_caller.get(caller, 0) >= self.per_caller:
-                raise RateLimitError(
-                    detail="You already have recipe adaptations in progress. "
-                           "Please wait for them to finish.",
-                    retry_after=5,
-                )
+                raise RateLimitError(detail=own_detail, retry_after=5)
             if self.in_flight < self.total:
                 break
             if time.monotonic() >= deadline:
-                raise ServiceUnavailableError(
-                    detail="Recipe adaptation is busy right now. Please try again in a moment.",
-                    retry_after=5,
-                )
+                raise ServiceUnavailableError(detail=busy_detail, retry_after=5)
             await asyncio.sleep(0.1)
         self.in_flight += 1
         self.by_caller[caller] = self.by_caller.get(caller, 0) + 1
@@ -232,30 +233,58 @@ class RecipeWrangler:
         return headers
 
     @classmethod
-    async def _request(cls, method: str, endpoint: str, *, slow: bool = False, **kwargs) -> httpx.Response:
+    def _require_client(cls) -> httpx.AsyncClient:
         if cls._client is None:
             raise RuntimeError(
                 "RecipeWrangler client not initialized. Call get_client() first."
             )
-        # Forward who is asking. RecipeWrangler authenticates nobody; it
-        # trusts this service to have done so. The correlation id rides along
-        # so RecipeWrangler's log lines for this call carry the same id as ours.
-        #
-        # Identity is built here and only here, from the verified token: an
-        # identity header name in `headers=` from anywhere else is dropped, and
-        # the token's values always win (RW-2). With
-        # RECIPEWRANGLER_ASSERTION_SECRET set, the same identity also goes out
-        # signed in X-WiseFood-Identity (GW-7).
+        return cls._client
+
+    @classmethod
+    def _forwarded_headers(cls, supplied: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        """Headers for every RecipeWrangler call, streamed or not.
+
+        Forward who is asking. RecipeWrangler authenticates nobody; it trusts
+        this service to have done so. The correlation id rides along so
+        RecipeWrangler's log lines for this call carry the same id as ours.
+
+        Identity is built here and only here, from the verified token: an
+        identity header name in `supplied` is dropped, and the token's values
+        always win (RW-2). With RECIPEWRANGLER_ASSERTION_SECRET set, the same
+        identity also goes out signed in X-WiseFood-Identity (GW-7). The
+        streamed search uses this too, so the two search routes cannot forward
+        different callers.
+        """
         import identity_assertion
 
-        forwarded = {
-            **identity_assertion.without_identity(kwargs.get('headers')),
+        return {
+            **identity_assertion.without_identity(supplied),
             **context.outbound_headers(),
             **cls.identity_headers(CURRENT_TOKEN_PAYLOAD.get()),
             **identity_assertion.header_for(
                 "recipewrangler", "RECIPEWRANGLER_ASSERTION_SECRET"
             ),
         }
+
+    @staticmethod
+    def _transport_error(exc: httpx.HTTPError) -> APIException:
+        """Our error for a call that never got an HTTP answer."""
+        if isinstance(exc, httpx.TimeoutException):
+            return APIException(
+                status_code=504,
+                detail="RecipeWrangler did not answer in time.",
+                code="upstream/timeout",
+                extra={"title": "UpstreamTimeout"},
+            )
+        # A refused or reset connection is "unavailable", not a 500.
+        return ServiceUnavailableError(
+            detail="RecipeWrangler is unavailable right now.", retry_after=5
+        )
+
+    @classmethod
+    async def _request(cls, method: str, endpoint: str, *, slow: bool = False, **kwargs) -> httpx.Response:
+        client = cls._require_client()
+        forwarded = cls._forwarded_headers(kwargs.get('headers'))
         if forwarded:
             kwargs['headers'] = forwarded
         else:
@@ -264,21 +293,11 @@ class RecipeWrangler:
         try:
             if slow:
                 async with _SLOW_CALLS.slot(_caller_key()):
-                    response = await cls._client.request(method, endpoint, **kwargs)
+                    response = await client.request(method, endpoint, **kwargs)
             else:
-                response = await cls._client.request(method, endpoint, **kwargs)
-        except httpx.TimeoutException as exc:
-            raise APIException(
-                status_code=504,
-                detail="RecipeWrangler did not answer in time.",
-                code="upstream/timeout",
-                extra={"title": "UpstreamTimeout"},
-            ) from exc
-        except httpx.RequestError as exc:
-            # A refused or reset connection is "unavailable", not a 500.
-            raise ServiceUnavailableError(
-                detail="RecipeWrangler is unavailable right now.", retry_after=5
-            ) from exc
+                response = await client.request(method, endpoint, **kwargs)
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            raise cls._transport_error(exc) from exc
         _raise_for_upstream(response)
         return response
 
@@ -377,7 +396,7 @@ class RecipeWrangler:
     )
 
     @classmethod
-    async def search_recipes(
+    def _search_payload(
         cls,
         question: str,
         exclude_allergens: list[str] = None,
@@ -389,8 +408,8 @@ class RecipeWrangler:
         offset: Optional[int] = None,
         exclude_ingredients: list[str] = None,
         **filters,
-    ):
-        """Search recipes via the knowledge graph."""
+    ) -> Dict[str, Any]:
+        """The body of a question search, for the plain and the streamed route alike."""
         payload = {
             "question": question,
             "exclude_allergens": exclude_allergens or [],
@@ -414,7 +433,71 @@ class RecipeWrangler:
         payload.update(
             {name: filters[name] for name in cls._FILTER_FIELDS if filters.get(name)}
         )
-        return await cls.post("/api/v1/recipes/search", json=payload)
+        return payload
+
+    @classmethod
+    async def search_recipes(cls, question: str, **kwargs):
+        """Search recipes from a question (and the caller's filters)."""
+        return await cls.post(
+            "/api/v1/recipes/search", json=cls._search_payload(question, **kwargs)
+        )
+
+    #: The streamed search's timeouts. `read` is the longest gap allowed
+    #: between two chunks, not the length of the search: RecipeWrangler sends a
+    #: keep-alive comment every 10 s and ends a search itself after 45 s.
+    SEARCH_STREAM_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=10.0)
+    SEARCH_STREAM_PATH = "/api/v1/recipes/search/stream"
+
+    @classmethod
+    async def search_recipes_stream(cls, question: str, **kwargs):
+        """The same search as `search_recipes`, as RecipeWrangler's SSE bytes.
+
+        An async generator, read like FoodScholar's QA stream: the caller pulls
+        the first chunk before it answers, so everything that can go wrong
+        before RecipeWrangler starts the stream is an ordinary error response:
+
+        * 404 or 405 (a RecipeWrangler without the stream route) becomes a 404,
+          on which the UI falls back to the plain search for the session;
+        * any other 4xx keeps its status and RecipeWrangler's short text, a 5xx
+          or 401 the generic one (`_raise_for_upstream`, as for every call);
+        * no answer at all is a 504 or a 503, as for every call.
+
+        The same body and the same identity headers as `search_recipes`, built
+        by the same two helpers. While the stream is open it holds one of the
+        slow-call slots, so a page of open searches cannot take every pooled
+        connection to RecipeWrangler from the fast reads (GW-12).
+        """
+        client = cls._require_client()
+        payload = cls._search_payload(question, **kwargs)
+        headers = cls._forwarded_headers({"Accept": "text/event-stream"})
+        try:
+            async with _SLOW_CALLS.slot(
+                _caller_key(),
+                own_detail="You already have several recipe requests in progress. "
+                           "Please wait for one to finish.",
+                busy_detail="Recipe search is busy right now. Please try again in a moment.",
+            ):
+                async with client.stream(
+                    "POST",
+                    cls.SEARCH_STREAM_PATH,
+                    json=payload,
+                    headers=headers,
+                    timeout=cls.SEARCH_STREAM_TIMEOUT,
+                ) as response:
+                    if response.status_code in (404, 405):
+                        raise APIException(
+                            status_code=404,
+                            detail="Streamed recipe search is not available.",
+                            code="recipewrangler/search_stream_unavailable",
+                            extra={"title": "NotFound", "upstream_status": response.status_code},
+                        )
+                    if response.status_code >= 400:
+                        await response.aread()
+                        _raise_for_upstream(response)
+                    async for chunk in response.aiter_bytes():
+                        yield chunk
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            raise cls._transport_error(exc) from exc
 
     @classmethod
     async def param_search_recipes(
