@@ -1,12 +1,15 @@
 from fastapi import APIRouter, Request, Depends, Query
+from fastapi.responses import StreamingResponse
 from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 from routers.generic import render
 import logging
+import context
 from auth import auth, _extract_roles
 from backend.recipewrangler import RECIPEWRANGLER
 from budget import guest_budget
 from exceptions import APIException, AuthorizationError
+from sse_relay import SseRelay
 from schemas import (
     CatalogSearchRequest,
     RecipeAdaptAnalysedRequest,
@@ -221,23 +224,16 @@ async def update_recipe(
     return RecipeUpdateResponse(**updated)
 
 
-@router.post(
-    "/recipes/search",
-    dependencies=[Depends(guest_budget("search"))],
-)
-@render()
-async def search_recipes(
-    payload: RecipeSearchRequest,
-    request: Request,
-    user: dict = Depends(auth()),
-):
-    """Search recipes via the knowledge graph."""
-    # Gated exactly as on /recipes/param_search. Withdrawn recipes are visible
-    # to the console, and a text search is how an expert actually finds one —
-    # leaving this ungated here would make the param_search gate decorative.
+def _search_arguments(payload: RecipeSearchRequest, user: dict) -> dict:
+    """What both question-search routes check and forward, in one place.
+
+    Gated exactly as on /recipes/param_search. Withdrawn recipes are visible
+    to the console, and a text search is how an expert actually finds one —
+    leaving this ungated here would make the param_search gate decorative.
+    """
     if payload.include_disabled:
         _require_console_roles(user, "include_disabled")
-    return await RECIPEWRANGLER.search_recipes(
+    return dict(
         question=payload.question,
         exclude_allergens=payload.exclude_allergens,
         diet_tags=payload.diet_tags,
@@ -254,6 +250,110 @@ async def search_recipes(
             name: getattr(payload, name)
             for name in RECIPEWRANGLER._FILTER_FIELDS
             if getattr(payload, name, None)
+        },
+    )
+
+
+@router.post(
+    "/recipes/search",
+    dependencies=[Depends(guest_budget("search"))],
+)
+@render()
+async def search_recipes(
+    payload: RecipeSearchRequest,
+    request: Request,
+    user: dict = Depends(auth()),
+):
+    """Search recipes via the knowledge graph."""
+    return await RECIPEWRANGLER.search_recipes(**_search_arguments(payload, user))
+
+
+#: What the gateway says when it has to end a search stream itself. The UI
+#: shows its own words by `code`; these only have to be safe to show.
+_STREAM_CUT = {
+    "timeout": "Recipe search did not answer in time.",
+    "search_unavailable": "Recipe search is unavailable right now.",
+    "internal": "Recipe search could not be completed.",
+}
+
+
+async def _relay_search(first_chunk: bytes, upstream, relay: SseRelay):
+    """RecipeWrangler's frames as they arrive, then exactly one ending.
+
+    RecipeWrangler ends every search with `done` or `error`. When it cannot
+    (it fell silent past the read timeout, or its connection dropped), the
+    gateway ends the stream with the contract's `error` frame instead of
+    cutting the connection after the 200. A browser that leaves cancels this
+    generator at its current await, which closes the upstream request and
+    frees its slow-call slot; nothing is caught on that path.
+    """
+    failure = None
+    try:
+        for frame in relay.feed(first_chunk):
+            yield frame
+        async for chunk in upstream:
+            for frame in relay.feed(chunk):
+                yield frame
+        for frame in relay.finish():
+            yield frame
+        if not relay.finished:
+            failure = ("search_unavailable", 502)
+            logger.warning("recipewrangler.search_stream.unfinished",
+                           extra={"search_id": relay.search_id, "seq": relay.seq})
+    except APIException as exc:
+        failure = ("timeout", 504) if exc.status_code == 504 else ("search_unavailable", exc.status_code)
+        logger.warning("recipewrangler.search_stream.cut",
+                       extra={"search_id": relay.search_id, "seq": relay.seq,
+                              "status": exc.status_code})
+    except Exception:
+        failure = ("internal", 500)
+        logger.exception("recipewrangler.search_stream.failed",
+                         extra={"search_id": relay.search_id, "seq": relay.seq})
+    if failure and relay.can_end_with_error():
+        code, status = failure
+        yield relay.error_frame(code, _STREAM_CUT[code], status)
+
+
+@router.post(
+    "/recipes/search/stream",
+    dependencies=[Depends(guest_budget("search"))],
+)
+async def search_recipes_stream(
+    payload: RecipeSearchRequest,
+    request: Request,
+    user: dict = Depends(auth()),
+):
+    """The question search, streamed: its steps as Server-Sent Events.
+
+    The same body, checks, guest budget (one stream is one search) and
+    forwarded identity as `/recipes/search`. RecipeWrangler's `step`,
+    `results`, `done` and `error` frames pass through as they come, without
+    the JSON envelope, as FoodScholar's QA stream does; `results` carries the
+    body `/recipes/search` answers with.
+
+    Not wrapped in `@render()`, and primed: the first frame is read before
+    the response starts, so a refusal (403, 422, 429), an upstream error or a
+    RecipeWrangler without this route (404: the UI then uses
+    `/recipes/search`) is an ordinary JSON error, never a 200 that says
+    nothing.
+    """
+    arguments = _search_arguments(payload, user)
+    relay = SseRelay(search_id=context.get_request_id())
+    upstream = RECIPEWRANGLER.search_recipes_stream(**arguments)
+    try:
+        first_chunk = await upstream.__anext__()
+    except StopAsyncIteration:
+        first_chunk = b""
+
+    return StreamingResponse(
+        _relay_search(first_chunk, upstream, relay),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            # Without this an nginx-style ingress may buffer the stream and
+            # the steps arrive all at once, at the end.
+            "X-Accel-Buffering": "no",
         },
     )
 
